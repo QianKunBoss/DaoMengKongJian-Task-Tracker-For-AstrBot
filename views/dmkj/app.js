@@ -114,11 +114,22 @@ function loadOverview() {
 
 function loadList() {
   var box = $("listBox");
-  box.innerHTML = '<div class="loading">加载中…</div>';
-  return api.get("activities", { q: ($("q") || {}).value || "", only_joinable: 1 }).then(function (r) {
+  var kw = (($("q") || {}).value || "").trim();
+  box.innerHTML = '<div class="loading">' + (kw ? "搜索中…" : "加载中…") + "</div>";
+  return api.get("activities", { q: kw, only_joinable: 1 }).then(function (r) {
     state.items = (r && r.items) || [];
-    if (!state.items.length) { box.innerHTML = '<div class="empty">没有可报名的活动</div>'; return; }
-    box.innerHTML = state.items.map(function (it) { return card(it, "list"); }).join("");
+    if (!state.items.length) {
+      box.innerHTML = '<div class="empty">'
+        + (kw ? "没搜到「" + esc(kw) + "」相关的可报名活动。\n换个更短的词试试，或关掉关键词看全部。" : "没有可报名的活动")
+        + "</div>";
+      return;
+    }
+    var head = "";
+    if (kw) {
+      head = '<div class="meta" style="margin:-2px 0 10px;font-size:12px;color:var(--sub)">'
+        + "「" + esc(kw) + "」命中 <b>" + (r.total || state.items.length) + "</b> 条（仅显示可报名）</div>";
+    }
+    box.innerHTML = head + state.items.map(function (it) { return card(it, "list"); }).join("");
   }).catch(function (e) {
     failBox(box, "活动列表加载失败：" + errText(e), loadList);
   });

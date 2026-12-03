@@ -127,34 +127,18 @@ class DmkjClient:
         return r.json()
 
     def list_activities(self, ctx: dict, search: dict = None):
-        search = search or {}
-        biz = {
-            "joinStartTime": "", "startTime": "", "endTime": "",
-            "joinFlag": search.get("join_flag", ""),
-            "collegeFlag": search.get("college_flag", ""),
-            "catalogId": search.get("catalog_id", ""),
-            "joinEndTime": "", "specialFlag": "",
-            "status": search.get("status", ""),
-            "keyword": search.get("keyword", ""),
-            "sort": "", "page": str(search.get("page", 1)),
-            "catalogId2": search.get("catalog_id2", ""),
-            "level": search.get("level", ""),
-        }
-        j = self._post("activity/activities", biz, ctx)
-        out = []
-        for it in (j.get("data") or {}).get("list") or []:
-            out.append({
-                "activityId": it.get("activityId"),
-                "name": it.get("name"),
-                "statusText": it.get("statusText"),
-                "status": str(it.get("status") or ""),
-                "activitytime": it.get("activitytime"),
-                "credit": it.get("maxScore"),
-                "imageUrl": it.get("imageUrl") or "",
-                "catalog": it.get("catalog2name") or "",
-                "boutique": bool(it.get("boutique")),
-            })
-        return out
+        """拉取活动列表（自动翻页，默认可通过 search.max_pages 指定页数上限）。
+
+        旧实现只取第 1 页（40 条），导致插件看到的活动远少于 App；
+        现在默认翻页直到 haveMore=False。
+        """
+        search = dict(search or {})
+        raw_mp = search.pop("max_pages", 10)
+        try:
+            max_pages = 10 if raw_mp is None or raw_mp == "" else int(raw_mp)
+        except (TypeError, ValueError):
+            max_pages = 10
+        return self.list_activities_all(ctx, search, max_pages=max_pages)
 
     def list_activities_page(self, ctx: dict, search: dict = None) -> dict:
         """分页查询列表，返回 {list, total, haveMore}（WebUI 列表用）。"""
@@ -173,20 +157,64 @@ class DmkjClient:
         }
         j = self._post("activity/activities", biz, ctx)
         d = j.get("data") or {}
-        out = []
-        for it in d.get("list") or []:
-            out.append({
-                "activityId": it.get("activityId"),
-                "name": it.get("name"),
-                "statusText": it.get("statusText"),
-                "status": str(it.get("status") or ""),
-                "activitytime": it.get("activitytime"),
-                "credit": it.get("maxScore"),
-                "imageUrl": it.get("imageUrl") or "",
-                "catalog": it.get("catalog2name") or "",
-                "boutique": bool(it.get("boutique")),
-            })
+        out = [self._item_brief(it) for it in (d.get("list") or [])]
         return {"list": out, "total": d.get("total") or 0, "haveMore": bool(d.get("haveMore"))}
+
+    @staticmethod
+    def _item_brief(it: dict) -> dict:
+        return {
+            "activityId": it.get("activityId"),
+            "name": it.get("name"),
+            "statusText": it.get("statusText"),
+            "status": str(it.get("status") or ""),
+            "activitytime": it.get("activitytime"),
+            "credit": it.get("maxScore"),
+            "imageUrl": it.get("imageUrl") or "",
+            "catalog": it.get("catalog2name") or "",
+            "boutique": bool(it.get("boutique")),
+        }
+
+    def list_activities_all(self, ctx: dict, search: dict = None, max_pages: int = 10,
+                            stop_after: int = 0):
+        """自动翻页拉取活动列表（接口每页固定 40 条，且 total 恒为 0，只能靠 haveMore 判断）。
+
+        max_pages：最多翻多少页（默认 10 -> 最多 400 条）。
+        stop_after：拿到这么多条就提前停（0 表示不限）。搜索场景用，避免无谓翻页。
+        返回去重后的列表（按 activityId 去重，保持服务端顺序）。
+        """
+        search = dict(search or {})
+        base_page = int(search.pop("page", 1) or 1)
+        out, seen = [], set()
+        for i in range(max(1, int(max_pages or 1))):
+            search["page"] = base_page + i
+            try:
+                r = self.list_activities_page(ctx, search)
+            except Exception:
+                if out:
+                    break  # 已拿到部分数据，翻页失败就停在这里
+                raise
+            for it in r["list"]:
+                aid = it.get("activityId")
+                if not aid or aid in seen:
+                    continue
+                seen.add(aid)
+                out.append(it)
+            if stop_after and len(out) >= stop_after:
+                break
+            if not r["haveMore"]:
+                break
+        return out
+
+    def search_activities(self, ctx: dict, keyword: str, max_pages: int = 5):
+        """按关键词搜索（下推到接口 keyword 参数，与 App 搜索一致）。
+
+        注意：接口的 keyword 是服务端模糊匹配；返回顺序不受本地控制，
+        因此这里不做本地过滤，由调用方决定是否再筛。
+        """
+        kw = (keyword or "").strip()
+        if not kw:
+            return self.list_activities_all(ctx, {}, max_pages=max_pages)
+        return self.list_activities_all(ctx, {"keyword": kw}, max_pages=max_pages)
 
     def get_detail(self, ctx: dict, activity_id):
         biz = {"activityId": activity_id}

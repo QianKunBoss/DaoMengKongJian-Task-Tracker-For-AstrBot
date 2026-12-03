@@ -77,7 +77,7 @@ except ImportError:  # pragma: no cover
         render_card = None
 
 PLUGIN_ID = "astrbot_plugin_dmkj_finder"
-PLUGIN_VERSION = "1.3.1"
+PLUGIN_VERSION = "1.3.2"
 
 # ---------------- 同名活动判定 ----------------
 # 到梦空间里同一活动常分多期（「xx讲座第2期」「xx讲座（第二期）」「xx讲座 - 3」），
@@ -373,7 +373,7 @@ class DmkjFinderPlugin(Star):
                     ctx.get("name") or "?", ctx.get("school") or "?", ctx.get("uid"),
                 )
 
-            acts = client.list_activities(ctx, self.config.get("search", {}) or {})
+            acts = client.list_activities(ctx, self._fetch_search())
             pool = self.seen.filter_new(acts) if filter_new else acts
             mode = "新增" if filter_new else "全量"
             logger.info(
@@ -383,23 +383,9 @@ class DmkjFinderPlugin(Star):
 
             def _fetch_detail(a):
                 try:
-                    d = client.get_detail(ctx, a["activityId"]) or {}
+                    return self._enrich_one(client, ctx, a)
                 except Exception:
-                    d = {}
-                b = dict(a)
-                b["excerpt"] = (((d.get("content") or "") + " " + (d.get("joinTip") or ""))[:120]).strip()
-                # 报名相关字段（推送过滤 + 抢报用）
-                b["joindate"] = d.get("joindate") or ""
-                b["joinstartdate"] = d.get("joinstartdate") or 0
-                b["joinenddate"] = d.get("joinenddate") or 0
-                b["joinwaydesc"] = d.get("joinWayDesc") or ""
-                b["joinmaxnum"] = d.get("joinmaxnum") or ""
-                b["join_num"] = d.get("joinNum") or 0
-                b["injoin"] = bool(d.get("injoin"))
-                b["signupid"] = d.get("signUpId") or 0
-                b["activity_status"] = str(d.get("status") or "")
-                b["unable_reason"] = d.get("unableJoinReason") or ""
-                return b
+                    return a
 
             # 并发拉详情（最多 5 并发，兼顾速度与对服务端友好）。无活动时直接返回。
             if not pool:
@@ -1258,6 +1244,34 @@ class DmkjFinderPlugin(Star):
         await self._send(text)
 
     # ---------------- 数据层（WebUI / LLM Tool 共用） ----------------
+    def _fetch_search(self) -> dict:
+        """组装接口侧筛选参数（配置段 fetch；兼容旧版 search 段）。
+
+        关键教训：join_flag=1 会让接口只返回极少量活动（实测 13 条 vs 全量 240 条），
+        因此这里默认**不传任何接口侧筛选**，一律拉全量，再由本地 _join_state 精确判定。
+        """
+        f = self.config.get("fetch", {}) or {}
+        old = self.config.get("search", {}) or {}  # 兼容旧配置
+        def pick(key, default=""):
+            v = f.get(key)
+            if v is None or v == "":
+                v = old.get(key, default)
+            return v
+        try:
+            raw_mp = f.get("max_pages", 10)
+            max_pages = 10 if raw_mp is None or raw_mp == "" else int(raw_mp)
+        except (TypeError, ValueError):
+            max_pages = 10
+        return {
+            "max_pages": max(1, min(max_pages, 30)),
+            "join_flag": pick("join_flag", ""),
+            "status": pick("status", ""),
+            "catalog_id": pick("catalog_id", ""),
+            "catalog_id2": pick("catalog_id2", ""),
+            "level": pick("level", ""),
+            "college_flag": pick("college_flag", ""),
+        }
+
     def _get_activities(self, refresh: bool = False, limit: int = 60) -> list:
         """取活动列表（带缓存，默认 3 分钟）。列表项已含报名状态字段。
 
@@ -1274,6 +1288,62 @@ class DmkjFinderPlugin(Star):
         self._acts_cache = acts
         self._acts_cache_ts = time.time()
         return acts
+
+    def _search_activities_remote(self, keyword: str, max_pages: int = 5) -> list:
+        """下推到接口做关键词搜索（与 App 搜索一致），返回带详情字段的活动列表。
+
+        这是修复「App 能搜到、插件搜不到」的关键：之前只在已缓存的几十条里做子串匹配，
+        命中率极低。现在关键词由服务端模糊匹配，再补齐详情字段。
+        """
+        kw = (keyword or "").strip()
+        if not kw:
+            return self._get_activities(False, 60)
+        acc = self.config.get("account", {}) or {}
+        if not acc.get("phone") or not acc.get("password"):
+            return []
+        try:
+            client = self._client
+            ctx = self._ctx
+            if client is None or ctx is None:
+                client = DmkjClient(
+                    version=self.config.get("version", "4.9.8"),
+                    timeout=int(self.config.get("timeout", 12)),
+                )
+                ctx = client.login(acc["phone"], acc["password"])
+                self._client = client
+                self._ctx = ctx
+            raw = client.search_activities(ctx, kw, max_pages=max_pages)
+
+            def _fetch_detail(a):
+                try:
+                    return self._enrich_one(client, ctx, a)
+                except Exception:
+                    return a
+            if not raw:
+                return []
+            with ThreadPoolExecutor(max_workers=min(5, len(raw))) as ex:
+                return list(ex.map(_fetch_detail, raw))
+        except Exception as e:
+            logger.warning("[dmkj_finder] 关键词搜索失败（%s）: %s", kw, e)
+            return []
+
+    @staticmethod
+    def _enrich_one(client, ctx, a: dict) -> dict:
+        """给列表项补上详情里的报名字段（推送过滤 / 抢报用）。"""
+        d = client.get_detail(ctx, a.get("activityId")) or {}
+        b = dict(a)
+        b["excerpt"] = (((d.get("content") or "") + " " + (d.get("joinTip") or ""))[:120]).strip()
+        b["joindate"] = d.get("joindate") or ""
+        b["joinstartdate"] = d.get("joinstartdate") or 0
+        b["joinenddate"] = d.get("joinenddate") or 0
+        b["joinwaydesc"] = d.get("joinWayDesc") or ""
+        b["joinmaxnum"] = d.get("joinmaxnum") or ""
+        b["join_num"] = d.get("joinNum") or 0
+        b["injoin"] = bool(d.get("injoin"))
+        b["signupid"] = d.get("signUpId") or 0
+        b["activity_status"] = str(d.get("status") or "")
+        b["unable_reason"] = d.get("unableJoinReason") or ""
+        return b
 
     def _credit_stats(self, acts: list) -> dict:
         """推算学分/诚信分。到梦空间 App 的学分与诚信分接口未公开，此处按真实活动数据推算。
@@ -1369,18 +1439,25 @@ class DmkjFinderPlugin(Star):
             only_joinable(boolean): 是否只返回能报名（或即将开放）的活动，默认 true
             limit(number): 最多返回多少条，默认 10
         """
-        acts = await asyncio.to_thread(self._get_activities, False, 60)
-        if not acts:
-            return "获取活动列表失败：请检查插件 account 配置（到梦空间账号密码）或网络。"
-        kw = (keyword or "").strip().lower()
+        kw = (keyword or "").strip()
         try:
             lim = max(1, min(int(limit or 10), 30))
         except (TypeError, ValueError):
             lim = 10
+        # 有关键词时走服务端搜索（与 App 搜索一致），否则用缓存全量
+        if kw:
+            acts = await asyncio.to_thread(self._search_activities_remote, kw, 5)
+        else:
+            acts = await asyncio.to_thread(self._get_activities, False, 60)
+        if not acts:
+            if kw:
+                return f"没有搜到活动（关键词：{kw}）。换个别名/更短的词再试，或留空关键词查看全部可报名活动。"
+            return "获取活动列表失败：请检查插件 account 配置（到梦空间账号密码）或网络。"
+        kwl = kw.lower()
         rows, total = [], 0
         for a in acts:
             b = self._activity_brief(a)
-            if kw and kw not in b["name"].lower():
+            if kwl and kwl not in b["name"].lower():
                 continue
             if only_joinable and b["join_state"] not in ("joinable", "upcoming"):
                 continue
@@ -1611,19 +1688,25 @@ class DmkjFinderPlugin(Star):
         _, json_response, request = getattr(self, "_web", (None, None, None))
         if json_response is None:
             return None
-        kw = (request.query.get("q", "") or "").strip().lower()
+        kw = (request.query.get("q", "") or "").strip()
         only = request.query.get("only_joinable", "1") in ("1", "true", "True", "")
         refresh = request.query.get("refresh", "0") in ("1", "true", "True")
-        acts = await asyncio.to_thread(self._get_activities, refresh, 60)
+        if kw:
+            # 有关键词：交给服务端模糊搜索，才能在全部活动里命中（与 App 搜索一致）
+            acts = await asyncio.to_thread(self._search_activities_remote, kw, 5)
+        else:
+            acts = await asyncio.to_thread(self._get_activities, refresh, 60)
+        kwl = kw.lower()
         rows = []
         for a in acts:
             b = self._activity_brief(a)
-            if kw and kw not in b["name"].lower():
+            if kwl and kwl not in b["name"].lower():
                 continue
             if only and b["join_state"] not in ("joinable", "upcoming"):
                 continue
             rows.append(b)
-        return json_response({"ok": True, "total": len(acts), "items": rows})
+        return json_response({"ok": True, "total": len(acts),
+                              "keyword": kw, "items": rows})
 
     async def api_detail(self):
         _, json_response, _request = getattr(self, "_web", (None, None, None))

@@ -63,6 +63,42 @@
       }
     }
   },
+  "fetch": {
+    "type": "object",
+    "description": "活动列表拉取范围（影响插件能看到多少个活动）",
+    "items": {
+      "max_pages": {
+        "type": "int",
+        "description": "最多翻多少页，每页 40 条（默认 10 = 最多 400 条）；调大能拿到更多历史活动，但拉取更慢",
+        "hint": "接口不返回总数，只返回 haveMore，所以只能靠翻页拿全。若插件里的活动比 App 少，先把这个值调大。",
+        "obvious_hint": true,
+        "default": 10
+      },
+      "join_flag": {
+        "type": "string",
+        "description": "接口侧报名状态筛选，建议留空（默认空）",
+        "hint": "⚠️ 实测填 1 会让接口只返回 13 条（全量 240 条），严重漏活动。留空即拉全量，再由插件本地按「可报名」精确过滤。",
+        "obvious_hint": true,
+        "default": ""
+      },
+      "status": {
+        "type": "string",
+        "description": "接口侧活动状态筛选，建议留空拉全部",
+        "hint": "实测：2=规划中 3=报名中 4=等待中 5=进行中 6=已结束/完结。留空 = 全部。只填 3 会漏掉「规划中」的活动。",
+        "default": ""
+      },
+      "catalog_id": {
+        "type": "string",
+        "description": "活动分类 ID 筛选（留空=全部分类）",
+        "default": ""
+      },
+      "level": {
+        "type": "string",
+        "description": "活动级别筛选（留空=全部）",
+        "default": ""
+      }
+    }
+  },
   "push": {
     "type": "object",
     "description": "推送目标配置",
