@@ -281,7 +281,7 @@ input[type=text]:focus{border-color:var(--primary-2)}
     return pad(d.getMonth()+1) + "/" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
   }
 
-  var ST = { pending:"⏳ 待开放", running:"🎯 抢报中", success:"✅ 已抢到",
+  var ST = { pending:"⏳ 待开放", asking:"❓ 待确认", running:"🎯 抢报中", success:"✅ 已抢到",
              failed:"❌ 失败", canceled:"🚫 已取消", expired:"⌛ 已过期" };
 
   function loadTasks(){
@@ -293,7 +293,16 @@ input[type=text]:focus{border-color:var(--primary-2)}
       if(!items.length){ box.innerHTML = '<div class="empty">暂无抢报任务</div>'; return; }
       box.innerHTML = items.map(function(t){
         var when = fmtWhen(t.start_ms);
-        var live = (t.state === "pending" || t.state === "running");
+        var live = (t.state === "pending" || t.state === "asking" || t.state === "running");
+        var btn = "";
+        if(t.state === "asking"){
+          btn = '<div class="acts">'
+            + '<button class="btn primary" data-act="yes" data-id="'+esc(t.activity_id)+'">要抢</button>'
+            + '<button class="btn" data-act="no" data-id="'+esc(t.activity_id)+'">不抢</button>'
+            + '</div>';
+        } else if(live){
+          btn = '<div class="acts"><button class="btn ghost" data-act="cancel" data-id="'+esc(t.activity_id)+'">取消任务</button></div>';
+        }
         return '<div class="card"><div class="top">'
           + '<div class="name">'+esc(t.name || t.activity_id)+'</div>'
           + '<span class="tag">'+esc(ST[t.state] || t.state)+'</span></div>'
@@ -301,7 +310,7 @@ input[type=text]:focus{border-color:var(--primary-2)}
           + '<span>尝试 <b>'+esc(t.tries)+'/'+esc(t.max_retry)+'</b></span>'
           + '<span class="pill">ID '+esc(t.activity_id)+'</span></div>'
           + (t.last_msg ? '<div class="meta" style="margin-top:4px"><span>'+esc(t.last_msg)+'</span></div>' : '')
-          + (live ? '<div class="acts"><button class="btn ghost" data-act="cancel" data-id="'+esc(t.activity_id)+'">取消任务</button></div>' : '')
+          + btn
           + '</div>';
       }).join("");
     }).catch(function(e){
@@ -331,6 +340,12 @@ input[type=text]:focus{border-color:var(--primary-2)}
     }).catch(function(e){ toast("取消失败：" + (e && e.message ? e.message : e)); });
   }
 
+  function doAnswer(id, want){
+    api.post("/grab/answer", { id: id, want: want }).then(function(r){
+      toast((r && r.msg) || "已提交"); loadTasks();
+    }).catch(function(e){ toast("提交失败：" + (e && e.message ? e.message : e)); });
+  }
+
   document.addEventListener("click", function(ev){
     var b = ev.target.closest("[data-act]");
     if(!b) return;
@@ -339,6 +354,8 @@ input[type=text]:focus{border-color:var(--primary-2)}
     if(act === "join") doJoin(id);
     else if(act === "grab") doGrab(id);
     else if(act === "cancel") doCancel(id);
+    else if(act === "yes") doAnswer(id, true);
+    else if(act === "no") doAnswer(id, false);
   });
 
   // Tab 切换

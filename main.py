@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -76,7 +77,37 @@ except ImportError:  # pragma: no cover
         render_card = None
 
 PLUGIN_ID = "astrbot_plugin_dmkj_finder"
-PLUGIN_VERSION = "1.2.1"
+PLUGIN_VERSION = "1.3.0"
+
+# ---------------- 同名活动判定 ----------------
+# 到梦空间里同一活动常分多期（「xx讲座第2期」「xx讲座（第二期）」「xx讲座 - 3」），
+# 归一化后名字相同即视为「同名活动」，用于「抢到一期后继续抢后续期次」。
+_CN_NUM = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+           "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+# 期次后缀：第N期 / N期 / 第N场 / N场次 / (第N期) / 【N】/ 二〇二四年 / 2024-2
+_SEQ_PATTERNS = [
+    re.compile(r"[（(\[【]\s*第?\s*[0-9一二三四五六七八九十百]+\s*[期场次讲季]\s*[)）\]】]"),
+    re.compile(r"第\s*[0-9一二三四五六七八九十百]+\s*[期场次讲季]"),
+    re.compile(r"(?<![0-9])\s*[0-9一二三四五六七八九十]+\s*[期场次](?![0-9])"),
+    re.compile(r"[（(]\s*[0-9]{1,3}\s*[)）]\s*$"),
+    re.compile(r"\s*[-—_－]\s*[0-9]{1,3}\s*$"),
+]
+
+
+def activity_base_name(name: str) -> str:
+    """去掉期次/场次/年份等后缀，得到用于「同名」比较的基名。
+
+    例：「心理健康讲座第2期」→「心理健康讲座」；
+        「读书打卡（第二期）」→「读书打卡」；
+        「志愿服务 - 3」→「志愿服务」。
+    """
+    s = str(name or "")
+    for pat in _SEQ_PATTERNS:
+        s = pat.sub("", s)
+    # 去掉空白、标点，让「讲座·第2期」与「讲座（2）」也能归一
+    s = re.sub(r"[\s\u3000·、,，.。:：;；!！?？\"'“”‘’《》<>~～\-—_－]+", "", s)
+    return s.lower()
+
 
 # 长图卡片模板（Jinja2）：白底 + 钢蓝主色 + 圆角卡片，full_page 截图即为长图
 CARD_TMPL = """<!DOCTYPE html>
@@ -203,6 +234,8 @@ class DmkjFinderPlugin(Star):
                 submit_fn=self._grab_submit,
                 detail_fn=self._grab_detail,
                 notify_fn=self._notify_grab,
+                confirm_fn=self._grab_confirm_send,
+                on_success_fn=self._grab_on_success,
             )
             self.grab_queue.start(loop)
         except Exception as e:
@@ -949,6 +982,9 @@ class DmkjFinderPlugin(Star):
             f"· 上次轮询：{last_s}\n"
             f"· 上次处理：{self._last_new_count}\n"
             f"· 推送目标：{target}\n"
+            f"· 抢报队列：进行中 {len(self.grab_queue.pending()) if self.grab_queue else 0} 个"
+            f"　开抢前询问：{'开（' + str(self._ask_wait()) + 's，无回复默认抢）' if self._ask_enabled() else '关'}"
+            f"　同名继续抢：{'开' if self._continue_same_enabled() else '关'}\n"
             f"· 开机总结推送：{'已完成' if self._startup_done else '未执行'}\n"
             f"· 最后错误：{self._last_error or '无'}"
         )
@@ -1015,13 +1051,9 @@ class DmkjFinderPlugin(Star):
             yield event.plain_result(f"❌《{name}》未解析到报名开放时间，无法预设")
             return
 
-        g = self.config.get("grab", {}) or {}
-        task = self.grab_queue.add(GrabTask(
+        task = self.grab_queue.add(self._make_grab_task(
             aid, name, start_ms, int(d.get("joinenddate") or 0),
-            lead=int(g.get("lead_seconds", 2) or 2),
-            interval_ms=int(g.get("retry_interval_ms", 800) or 800),
-            max_retry=int(g.get("max_retry", 8) or 8),
-            note=str(d.get("joinWayDesc") or ""),
+            str(d.get("joinWayDesc") or ""),
         ))
         when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(start_ms / 1000))
         if task.state != "pending":
@@ -1064,6 +1096,32 @@ class DmkjFinderPlugin(Star):
         lines.append("\n/dmkj cancel <ID> 取消　　/dmkj tasks clear 清理已结束")
         yield event.plain_result("\n".join(lines))
 
+    @dmkj.command("yes")
+    async def dmkj_yes(self, event: AstrMessageEvent, activity_id: str = ""):
+        """确认要抢：/dmkj yes（对所有待确认任务）或 /dmkj yes <活动ID>"""
+        q = self.grab_queue
+        if q is None:
+            yield event.plain_result("❌ 抢报队列未启动")
+            return
+        n = q.answer((activity_id or "").strip(), want=True)
+        if n:
+            yield event.plain_result(f"✅ 收到，将按计划抢报（{n} 个任务）")
+        else:
+            yield event.plain_result("当前没有待确认的抢报任务")
+
+    @dmkj.command("no")
+    async def dmkj_no(self, event: AstrMessageEvent, activity_id: str = ""):
+        """确认不抢：/dmkj no（取消所有待确认任务）或 /dmkj no <活动ID>"""
+        q = self.grab_queue
+        if q is None:
+            yield event.plain_result("❌ 抢报队列未启动")
+            return
+        n = q.answer((activity_id or "").strip(), want=False)
+        if n:
+            yield event.plain_result(f"🚫 已取消 {n} 个待确认的抢报任务")
+        else:
+            yield event.plain_result("当前没有待确认的抢报任务")
+
     @dmkj.command("cancel")
     async def dmkj_cancel(self, event: AstrMessageEvent, activity_id: str = ""):
         """取消/清理抢报任务：/dmkj cancel clear 清理已结束，/dmkj cancel <ID> 取消单个"""
@@ -1083,6 +1141,93 @@ class DmkjFinderPlugin(Star):
         yield event.plain_result(f"{'🚫 已取消任务 ' + aid if ok else '没找到进行中的任务：' + aid}")
 
     # ---------------- 抢报队列回调 ----------------
+    def _grab_cfg(self) -> dict:
+        return self.config.get("grab", {}) or {}
+
+    def _ask_enabled(self) -> bool:
+        """开抢前是否询问（无回复默认抢）。"""
+        return bool(self._grab_cfg().get("ask_before_grab", False))
+
+    def _ask_wait(self) -> int:
+        try:
+            return max(0, int(self._grab_cfg().get("ask_wait_seconds", 60) or 60))
+        except (TypeError, ValueError):
+            return 60
+
+    def _continue_same_enabled(self) -> bool:
+        """抢到一期后是否继续抢同名活动的后续期次。"""
+        return bool(self._grab_cfg().get("continue_same_name", False))
+
+    def _make_grab_task(self, activity_id, name, start_ms, end_ms=0, note="") -> GrabTask:
+        """按配置构造抢报任务（统一注入询问参数与同名基名）。"""
+        g = self._grab_cfg()
+        return GrabTask(
+            activity_id, name, start_ms, end_ms,
+            lead=int(g.get("lead_seconds", 2) or 2),
+            interval_ms=int(g.get("retry_interval_ms", 800) or 800),
+            max_retry=int(g.get("max_retry", 8) or 8),
+            note=note,
+            ask=self._ask_enabled(),
+            ask_wait=self._ask_wait(),
+            base_name=activity_base_name(name),
+        )
+
+    async def _grab_confirm_send(self, task, text: str):
+        """队列回调：把「是否抢」询问推到推送会话。"""
+        logger.info("[dmkj_finder] ❓ 等待确认：《%s》%ds 内回 /dmkj yes 或 /dmkj no",
+                    task.name, task.ask_wait)
+        await self._send(text)
+
+    async def _grab_on_success(self, task):
+        """队列回调：抢到后若开启「同名继续抢」，把该基名下待开放的后续活动加入队列。"""
+        if not self._continue_same_enabled():
+            return
+        base = task.base_name or activity_base_name(task.name)
+        if not base:
+            return
+        try:
+            acts = await asyncio.to_thread(self._get_activities, True, 60)
+        except Exception as e:
+            logger.warning("[dmkj_finder] 同名继续抢：拉取活动列表失败: %s", e)
+            return
+
+        added, skipped = [], 0
+        for a in acts:
+            aid = str(a.get("activityId") or "")
+            if not aid or aid == task.activity_id:
+                continue
+            if activity_base_name(a.get("name")) != base:
+                continue
+            # 只要还没报名、还有报名时间的（已报名/无开放时间的跳过）
+            if a.get("injoin") or a.get("signupid"):
+                skipped += 1
+                continue
+            start_ms = int(a.get("joinstartdate") or 0)
+            if a.get("unable_reason") or not start_ms:
+                skipped += 1
+                continue
+            if self.grab_queue.has_pending_for(base) and any(
+                    t.activity_id == aid and t.state in ("pending", "asking", "running")
+                    for t in self.grab_queue.tasks):
+                skipped += 1
+                continue
+            nt = self.grab_queue.add(self._make_grab_task(
+                aid, a.get("name") or aid, start_ms,
+                int(a.get("joinenddate") or 0), str(a.get("joinwaydesc") or ""),
+            ))
+            if nt.activity_id == aid:
+                added.append(a.get("name") or aid)
+
+        if added:
+            lines = [f"🔁 已抢到《{task.name}》，同名活动还有 {len(added)} 个后续期次，已加入抢报队列："]
+            lines += [f"  · {n}" for n in added]
+            if skipped:
+                lines.append(f"（另有 {skipped} 个同名活动因已报名/受限/无报名时间被跳过）")
+            await self._send("\n".join(lines))
+            logger.info("[dmkj_finder] 🔁 同名继续抢：新增 %d 个任务", len(added))
+        else:
+            logger.info("[dmkj_finder] 🔁 同名继续抢：没有可加入的后续期次（跳过 %d 个）", skipped)
+
     def _grab_ensure_login(self) -> bool:
         """确保已登录；未登录则以全量模式拉一次（顺带刷新列表缓存）。"""
         if self._client is not None and self._ctx is not None:
@@ -1379,13 +1524,9 @@ class DmkjFinderPlugin(Star):
         start_ms = int(d.get("joinstartdate") or 0)
         if not start_ms:
             return f"《{d.get('name')}》没有解析到报名开放时间，无法预设。"
-        g = self.config.get("grab", {}) or {}
-        task = self.grab_queue.add(GrabTask(
+        task = self.grab_queue.add(self._make_grab_task(
             aid, d.get("name") or aid, start_ms, int(d.get("joinenddate") or 0),
-            lead=int(g.get("lead_seconds", 2) or 2),
-            interval_ms=int(g.get("retry_interval_ms", 800) or 800),
-            max_retry=int(g.get("max_retry", 8) or 8),
-            note=str(d.get("joinWayDesc") or ""),
+            str(d.get("joinWayDesc") or ""),
         ))
         when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(start_ms / 1000))
         if task.state != "pending":
@@ -1432,6 +1573,7 @@ class DmkjFinderPlugin(Star):
             ("/join", self.api_join, ["POST"], "报名活动"),
             ("/grab", self.api_grab, ["POST"], "预设抢报"),
             ("/grab/cancel", self.api_grab_cancel, ["POST"], "取消抢报"),
+            ("/grab/answer", self.api_grab_answer, ["POST"], "确认是否抢报"),
             ("/tasks", self.api_tasks, ["GET"], "抢报任务列表"),
         ]
         ok = 0
@@ -1565,13 +1707,9 @@ class DmkjFinderPlugin(Star):
         start_ms = int(d.get("joinstartdate") or 0)
         if not start_ms:
             return json_response({"ok": False, "msg": "未解析到报名开放时间"})
-        g = self.config.get("grab", {}) or {}
-        t = self.grab_queue.add(GrabTask(
+        t = self.grab_queue.add(self._make_grab_task(
             aid, d.get("name") or aid, start_ms, int(d.get("joinenddate") or 0),
-            lead=int(g.get("lead_seconds", 2) or 2),
-            interval_ms=int(g.get("retry_interval_ms", 800) or 800),
-            max_retry=int(g.get("max_retry", 8) or 8),
-            note=str(d.get("joinWayDesc") or ""),
+            str(d.get("joinWayDesc") or ""),
         ))
         return json_response({"ok": True, "msg": f"已预设抢报：{t.name}", "task": t.to_dict()})
 
@@ -1588,6 +1726,20 @@ class DmkjFinderPlugin(Star):
             return json_response({"ok": True, "msg": f"已清理 {n} 条"})
         ok = self.grab_queue.cancel(aid)
         return json_response({"ok": ok, "msg": "已取消" if ok else "未找到进行中的任务"})
+
+    async def api_grab_answer(self):
+        _, json_response, request = getattr(self, "_web", (None, None, None))
+        if json_response is None:
+            return None
+        if self.grab_queue is None:
+            return json_response({"ok": False, "msg": "抢报队列未启动"})
+        body = await request.json(default={}) or {}
+        aid = str(body.get("id") or "").strip()
+        want = bool(body.get("want", True))
+        n = self.grab_queue.answer(aid, want=want)
+        if not n:
+            return json_response({"ok": False, "msg": "没有待确认的任务"})
+        return json_response({"ok": True, "msg": ("已确认要抢" if want else "已确认不抢") + f"（{n} 个）"})
 
     async def api_tasks(self):
         _, json_response, _request = getattr(self, "_web", (None, None, None))

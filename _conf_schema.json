@@ -135,6 +135,23 @@
         "type": "int",
         "description": "最多重试次数（默认 8）",
         "default": 8
+      },
+      "ask_before_grab": {
+        "type": "bool",
+        "description": "开始抢报前先询问是否抢（默认关）",
+        "default": false
+      },
+      "ask_wait_seconds": {
+        "type": "int",
+        "description": "询问后等待回复的秒数，超时无回复则默认照抢（默认 60）",
+        "default": 60
+      },
+      "continue_same_name": {
+        "type": "bool",
+        "description": "抢到一期后继续抢同名活动的后续期次（默认关）",
+        "hint": "同名判定：去掉「第2期 / (二) / -3」等期次后缀后名字相同即算同名。开启后抢到一条会自动把后续期次加入队列。",
+        "obvious_hint": true,
+        "default": false
       }
     }
   }
