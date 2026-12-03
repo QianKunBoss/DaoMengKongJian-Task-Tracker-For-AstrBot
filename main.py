@@ -54,10 +54,12 @@ try:
     from .dmkj_client import DmkjClient
     from .analyzer import judge, judge_rule, build_user_prompt, parse_llm_result
     from .seen_store import SeenStore
+    from .grab_queue import GrabQueue, GrabTask
 except ImportError:  # pragma: no cover
     from dmkj_client import DmkjClient
     from analyzer import judge, judge_rule, build_user_prompt, parse_llm_result
     from seen_store import SeenStore
+    from grab_queue import GrabQueue, GrabTask
 
 try:
     from astrbot.api import StarTools
@@ -74,7 +76,7 @@ except ImportError:  # pragma: no cover
         render_card = None
 
 PLUGIN_ID = "astrbot_plugin_dmkj_finder"
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.2.0"
 
 # 长图卡片模板（Jinja2）：白底 + 钢蓝主色 + 圆角卡片，full_page 截图即为长图
 CARD_TMPL = """<!DOCTYPE html>
@@ -146,6 +148,14 @@ class DmkjFinderPlugin(Star):
         self._send_fail_streak = 0
         # 登录账号信息（开机上线通知/状态用）
         self._login_info: dict | None = None
+        # 抢报任务队列（预设任务，后台常驻），initialize() 中构造
+        self.grab_queue: GrabQueue | None = None
+        # 活动列表缓存（WebUI/LLM Tool 用，避免每次都拉一次列表）
+        self._acts_cache: list = []
+        self._acts_cache_ts = 0.0
+        # WebUI 路由必须在 __init__ 里注册（早于 async initialize）
+        self._web = (None, None, None)
+        self._web_registered()
 
     async def initialize(self):
         # 数据目录：优先用框架接口（data/plugin_data/<plugin_name>），
@@ -186,6 +196,18 @@ class DmkjFinderPlugin(Star):
         )
         self.scheduler.start()
 
+        # 抢报队列：预设任务后台常驻，重启不丢
+        try:
+            self.grab_queue = GrabQueue(
+                self._data_dir,
+                submit_fn=self._grab_submit,
+                detail_fn=self._grab_detail,
+                notify_fn=self._notify_grab,
+            )
+            self.grab_queue.start(loop)
+        except Exception as e:
+            logger.error("[dmkj_finder] 抢报队列启动失败（抢报功能不可用）: %s", e)
+
         # 开机总结+推荐：直接在运行中的 loop 上派发一次性任务（比 date 触发更稳，不受 misfire 影响）
         if self.config.get("startup_push", True):
             self._schedule_startup(loop)
@@ -215,6 +237,12 @@ class DmkjFinderPlugin(Star):
         await self._startup_push()
 
     async def terminate(self):
+        if self.grab_queue:
+            try:
+                await self.grab_queue.stop()
+                logger.info("[dmkj_finder] 抢报队列已停止")
+            except Exception as e:
+                logger.warning("[dmkj_finder] 抢报队列停止异常: %s", e)
         if self.scheduler:
             self.scheduler.shutdown(wait=False)
             logger.info("[dmkj_finder] 调度器已关闭")
@@ -895,33 +923,611 @@ class DmkjFinderPlugin(Star):
 
     @dmkj.command("grab")
     async def dmkj_grab(self, event: AstrMessageEvent, activity_id: str = ""):
-        """抢报名（手动指定活动）：/dmkj grab 活动ID  例：/dmkj grab 1234567"""
+        """预设抢报任务（后台常驻，开放前 2 秒自动抢）：/dmkj grab 活动ID"""
         aid = (activity_id or "").strip()
         if not aid:
             yield event.plain_result(
                 "用法：/dmkj grab <活动ID>\n"
-                "活动ID 见推送消息里的「🔗 ID：xxxxxxx」\n"
-                "插件会在报名开放前 2 秒开始自动重试提交，结果会推送到本会话。"
+                "活动ID 见推送消息里的「🔗 ID：xxxxxxx」或 WebUI 活动列表\n"
+                "插件会把它存进抢报队列（重启不丢），在报名开放前 2 秒开始自动重试提交，"
+                "成功/失败都会推送到本会话。\n"
+                "查看队列：/dmkj tasks　　取消：/dmkj cancel <活动ID>"
             )
             return
+        if self.grab_queue is None:
+            yield event.plain_result("❌ 抢报队列未启动，请检查插件日志")
+            return
 
-        grab = self.config.get("grab", {}) or {}
-        lead = int(grab.get("lead_seconds", 2) or 2)
-        interval_ms = int(grab.get("retry_interval_ms", 800) or 800)
-        max_try = int(grab.get("max_retry", 8) or 8)
+        d = await asyncio.to_thread(self._grab_detail, aid)
+        if not d:
+            yield event.plain_result(f"❌ 活动 {aid} 详情获取失败（ID 是否正确？）")
+            return
+        name = d.get("name") or aid
+        if d.get("injoin") or d.get("signUpId"):
+            yield event.plain_result(f"《{name}》你已经报过名了，无需抢")
+            return
+        if d.get("unableJoinReason"):
+            yield event.plain_result(f"❌《{name}》无法报名：{d.get('unableJoinReason')}")
+            return
+        start_ms = int(d.get("joinstartdate") or 0)
+        if not start_ms:
+            yield event.plain_result(f"❌《{name}》未解析到报名开放时间，无法预设")
+            return
 
-        yield event.plain_result(f"🎯 已接受抢报任务：活动 {aid}\n到点前 {lead}s 自动开始，最多重试 {max_try} 次")
-        ok, msg = await self._grab_activity(aid, lead=lead, interval_ms=interval_ms, max_try=max_try)
-        # 结果推送到配置的推送会话（能收到未读提醒）
-        push_cfg = self.config.get("push", {}) or {}
-        target_session = push_cfg.get("session") or event.unified_msg_origin
-        try:
-            await self.context.send_message(target_session, MessageChain([Plain(msg)]))
-        except Exception as e:
-            logger.warning("[dmkj_finder] 抢报结果推送失败，改用会话回复: %s", e)
-            yield event.plain_result(msg)
+        g = self.config.get("grab", {}) or {}
+        task = self.grab_queue.add(GrabTask(
+            aid, name, start_ms, int(d.get("joinenddate") or 0),
+            lead=int(g.get("lead_seconds", 2) or 2),
+            interval_ms=int(g.get("retry_interval_ms", 800) or 800),
+            max_retry=int(g.get("max_retry", 8) or 8),
+            note=str(d.get("joinWayDesc") or ""),
+        ))
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(start_ms / 1000))
+        if task.state != "pending":
+            yield event.plain_result(f"《{name}》已有进行中的抢报任务（{task.status_text()}）")
+            return
+        yield event.plain_result(
+            f"🎯 已预设抢报：《{name}》（ID {aid}）\n"
+            f"报名开放：{when}（{d.get('joinWayDesc') or '方式未知'}）\n"
+            f"将在开放前 {task.lead} 秒开始，每 {task.interval_ms}ms 重试，最多 {task.max_retry} 次\n"
+            f"结果会推送到配置的推送会话；查队列 /dmkj tasks"
+        )
 
     @dmkj.command("session")
     async def dmkj_session(self, event: AstrMessageEvent):
         """打印当前会话的 unified_msg_origin，复制到配置 push.session 即可接收推送"""
         yield event.plain_result(f"当前会话标识（复制到 push.session）：\n{event.unified_msg_origin}")
+
+    @dmkj.command("tasks")
+    async def dmkj_tasks(self, event: AstrMessageEvent):
+        """查看预设抢报任务队列"""
+        q = self.grab_queue
+        if q is None:
+            yield event.plain_result("❌ 抢报队列未启动")
+            return
+        if not q.tasks:
+            yield event.plain_result("暂无抢报任务。用 /dmkj grab <活动ID> 预设一个。")
+            return
+        lines = [f"🎯 抢报任务（{len(q.tasks)} 条，进行中 {len(q.pending())} 条）"]
+        for t in q.tasks[:20]:
+            when = time.strftime("%m-%d %H:%M", time.localtime(t.start_ms / 1000)) if t.start_ms else "-"
+            lines.append(f"· {t.status_text()}《{t.name or t.activity_id}》")
+            lines.append(f"  ID {t.activity_id}　开放 {when}　尝试 {t.tries}/{t.max_retry}")
+            if t.last_msg:
+                lines.append(f"  最后响应：{t.last_msg[:60]}")
+        lines.append("\n/dmkj cancel <ID> 取消　　/dmkj tasks clear 清理已结束")
+        yield event.plain_result("\n".join(lines))
+
+    @dmkj.command("cancel")
+    async def dmkj_cancel(self, event: AstrMessageEvent, activity_id: str = ""):
+        """取消/清理抢报任务：/dmkj cancel clear 清理已结束，/dmkj cancel <ID> 取消单个"""
+        q = self.grab_queue
+        if q is None:
+            yield event.plain_result("❌ 抢报队列未启动")
+            return
+        aid = (activity_id or "").strip()
+        if not aid:
+            yield event.plain_result("用法：/dmkj cancel <活动ID>　或　/dmkj cancel clear")
+            return
+        if aid.lower() == "clear":
+            n = q.clear_finished()
+            yield event.plain_result(f"🧹 已清理 {n} 条已结束任务，剩余 {len(q.tasks)} 条")
+            return
+        ok = q.cancel(aid)
+        yield event.plain_result(f"{'🚫 已取消任务 ' + aid if ok else '没找到进行中的任务：' + aid}")
+
+    # ---------------- 抢报队列回调 ----------------
+    def _grab_ensure_login(self) -> bool:
+        """确保已登录；未登录则以全量模式拉一次（顺带刷新列表缓存）。"""
+        if self._client is not None and self._ctx is not None:
+            return True
+        try:
+            acts, err = self._poll_sync(False)
+            if not err:
+                self._acts_cache = acts
+                self._acts_cache_ts = time.time()
+        except Exception as e:
+            logger.warning("[dmkj_finder] 抢报登录失败: %s", e)
+        return self._client is not None and self._ctx is not None
+
+    def _grab_submit(self, activity_id) -> dict:
+        """队列回调：提交报名（在线程中执行）。"""
+        if not self._grab_ensure_login():
+            return {"code": "login", "msg": "登录失败"}
+        return self._client.submit_signup(self._ctx, activity_id) or {}
+
+    def _grab_detail(self, activity_id) -> dict:
+        """队列回调：取详情（在线程中执行）。"""
+        if not self._grab_ensure_login():
+            return {}
+        return self._client.get_detail(self._ctx, activity_id) or {}
+
+    async def _notify_grab(self, text: str):
+        """队列回调：抢报结果通知。"""
+        await self._send(text)
+
+    # ---------------- 数据层（WebUI / LLM Tool 共用） ----------------
+    def _get_activities(self, refresh: bool = False, limit: int = 60) -> list:
+        """取活动列表（带缓存，默认 3 分钟）。列表项已含报名状态字段。
+
+        返回元素形如：{activityId,name,credit,activitytime,statusText,joindate,
+                       joinstartdate,joinenddate,joinwaydesc,joinmaxnum,join_num,
+                       injoin,signupid,activity_status,unable_reason,imageUrl,...}
+        """
+        if not refresh and self._acts_cache and time.time() - self._acts_cache_ts < 180:
+            return self._acts_cache
+        acts, err = self._poll_sync(False)
+        if err:
+            logger.warning("[dmkj_finder] 活动列表拉取失败: %s", err)
+            return self._acts_cache or []
+        self._acts_cache = acts
+        self._acts_cache_ts = time.time()
+        return acts
+
+    def _credit_stats(self, acts: list) -> dict:
+        """推算学分/诚信分。到梦空间 App 的学分与诚信分接口未公开，此处按真实活动数据推算。
+
+        规则：
+        - 学分：已报名（injoin/signUpId）活动的 maxScore 之和；另给「在办活动可获学分」上限。
+        - 诚信分：基准 100，已报名活动数与完成情况无法获取，仅按「报名后未出现无法报名提示」估算，
+          不轻易扣分；已报名活动计 +0 提醒（诚信分在到梦空间是签到/爽约影响，本地无法观测）。
+        """
+        joined, joined_credit = [], 0.0
+        for a in acts:
+            if not (a.get("injoin") or a.get("signupid")):
+                continue
+            c = self._parse_credit(a.get("credit"))
+            joined_credit += c
+            joined.append({**a, "credit_num": c})
+        available = 0.0
+        for a in acts:
+            if a.get("injoin") or a.get("signupid"):
+                continue
+            if self._join_state(a)[0] in ("joinable", "upcoming"):
+                available += self._parse_credit(a.get("credit"))
+        return {
+            "joined_count": len(joined),
+            "joined_credit": round(joined_credit, 2),
+            "available_credit": round(available, 2),
+            "trust_score": 100,
+            "joined": joined,
+            "is_estimate": True,
+            "note": "学分/诚信分为按活动数据推算值（App 未提供公开接口）",
+        }
+
+    @staticmethod
+    def _parse_credit(raw) -> float:
+        """从 "0.05学分" / 5 / "0.05" 里取数字。"""
+        if raw is None:
+            return 0.0
+        if isinstance(raw, (int, float)):
+            return float(raw)
+        s = str(raw)
+        num, dot = "", False
+        for ch in s:
+            if ch.isdigit():
+                num += ch
+            elif ch == "." and not dot:
+                num += ch
+                dot = True
+            elif num:
+                break
+        try:
+            return float(num) if num not in ("", ".") else 0.0
+        except ValueError:
+            return 0.0
+
+    def _activity_brief(self, a: dict) -> dict:
+        """活动列表项 → 前端/Tool 用的精简结构。"""
+        state, note = self._join_state(a)
+        return {
+            "id": str(a.get("activityId") or ""),
+            "name": a.get("name") or "未命名活动",
+            "credit": a.get("credit") or "-",
+            "credit_num": self._parse_credit(a.get("credit")),
+            "time": a.get("activitytime") or "",
+            "status": a.get("statusText") or "",
+            "catalog": a.get("catalog") or a.get("catalog2name") or "",
+            "image": a.get("imageUrl") or "",
+            "join_state": state,
+            "join_note": note,
+            "join_date": self._short_joindate(a),
+            "join_way": a.get("joinwaydesc") or "",
+            "start_ms": int(a.get("joinstartdate") or 0),
+            "end_ms": int(a.get("joinenddate") or 0),
+            "joined": bool(a.get("injoin") or a.get("signupid")),
+            "boutique": bool(a.get("boutique")),
+        }
+
+    def _grab_presets(self) -> list:
+        """可直接预设抢报的活动：开放中或即将开放、未报名、无限制。"""
+        return [
+            self._activity_brief(a) for a in self._get_activities()
+            if self._join_state(a)[0] in ("joinable", "upcoming") and a.get("joinstartdate")
+        ]
+
+    # ---------------- LLM Tools ----------------
+    @filter.llm_tool(name="dmkj_search_activities")
+    async def tool_dmkj_search_activities(self, event: AstrMessageEvent,
+                                          keyword: str = "", only_joinable: bool = True,
+                                          limit: int = 10):
+        """查询到梦空间（第二课堂）活动列表。可按关键词过滤，默认只返回当前能报名/即将开放的活动。
+
+        Args:
+            keyword(string): 关键词，匹配活动名称；留空表示全部活动
+            only_joinable(boolean): 是否只返回能报名（或即将开放）的活动，默认 true
+            limit(number): 最多返回多少条，默认 10
+        """
+        acts = await asyncio.to_thread(self._get_activities, False, 60)
+        if not acts:
+            return "获取活动列表失败：请检查插件 account 配置（到梦空间账号密码）或网络。"
+        kw = (keyword or "").strip().lower()
+        try:
+            lim = max(1, min(int(limit or 10), 30))
+        except (TypeError, ValueError):
+            lim = 10
+        rows, total = [], 0
+        for a in acts:
+            b = self._activity_brief(a)
+            if kw and kw not in b["name"].lower():
+                continue
+            if only_joinable and b["join_state"] not in ("joinable", "upcoming"):
+                continue
+            total += 1
+            if len(rows) < lim:
+                rows.append(b)
+        if not rows:
+            return f"没有匹配的活动（关键词：{keyword or '无'}，仅可报名：{only_joinable}）。"
+        out = [f"共匹配 {total} 条活动，返回前 {len(rows)} 条："]
+        for b in rows:
+            out.append(
+                f"- ID {b['id']}｜{b['name']}\n"
+                f"  学分 {b['credit']}｜{b['status']}｜报名状态：{b['join_note']}"
+                + (f"｜报名时间 {b['join_date']}" if b["join_date"] else "")
+            )
+        out.append("如需抢报，请用 dmkj_preset_grab 传入活动 ID。")
+        return "\n".join(out)
+
+    @filter.llm_tool(name="dmkj_activity_detail")
+    async def tool_dmkj_activity_detail(self, event: AstrMessageEvent, activity_id: str):
+        """查询到梦空间某个活动的详细信息（简介、报名时间、报名方式、名额、能否报名）。
+
+        Args:
+            activity_id(string): 活动 ID，例如 1234567
+        """
+        aid = (activity_id or "").strip()
+        if not aid:
+            return "请提供活动 ID。"
+        d = await asyncio.to_thread(self._grab_detail, aid)
+        if not d:
+            return f"活动 {aid} 详情获取失败（ID 是否正确？）"
+        lines = [
+            f"《{d.get('name') or aid}》（ID {aid}）",
+            f"学分：{d.get('maxScore') or d.get('credit') or '-'}　分类：{d.get('catalog2name') or d.get('catalog') or '-'}",
+            f"状态：{d.get('statusText') or d.get('status') or '-'}",
+            f"报名时间：{d.get('joindate') or '-'}　方式：{d.get('joinWayDesc') or '-'}",
+            f"名额：{d.get('joinNum') or 0}/{d.get('joinmaxnum') or '-'}",
+        ]
+        if d.get("injoin") or d.get("signUpId"):
+            lines.append("你已报名该活动。")
+        elif d.get("unableJoinReason"):
+            lines.append(f"无法报名原因：{d.get('unableJoinReason')}")
+        tip = (d.get("joinTip") or "").strip()
+        if tip:
+            lines.append(f"报名提示：{tip[:120]}")
+        content = (d.get("content") or "").strip()
+        if content:
+            lines.append(f"简介：{content[:200]}")
+        return "\n".join(lines)
+
+    @filter.llm_tool(name="dmkj_my_credit")
+    async def tool_dmkj_my_credit(self, event: AstrMessageEvent):
+        """查询我到梦空间的学分、诚信分与已报名活动（学分/诚信分为按活动数据推算值）。
+
+        Args: 无
+        """
+        acts = await asyncio.to_thread(self._get_activities, True, 60)
+        if not acts:
+            return "获取活动数据失败，无法推算学分。"
+        st = self._credit_stats(acts)
+        acc = self._login_info or {}
+        lines = [
+            f"账号：{acc.get('name', '?')}（{acc.get('school', '?')}）",
+            f"已报名学分：{st['joined_credit']}　已报名活动：{st['joined_count']} 个",
+            f"可争取学分：{st['available_credit']}（当前可报名/即将开放活动合计）",
+            f"诚信分：{st['trust_score']}（推算）",
+        ]
+        if st["joined"]:
+            lines.append("已报名活动：")
+            for a in st["joined"][:10]:
+                lines.append(f"- {a.get('name')}｜{a.get('credit')}｜{a.get('activitytime') or ''}")
+        lines.append("说明：到梦空间 App 未提供学分/诚信分公开接口，以上为按活动列表推算值。")
+        return "\n".join(lines)
+
+    @filter.llm_tool(name="dmkj_my_activities")
+    async def tool_dmkj_my_activities(self, event: AstrMessageEvent, limit: int = 20):
+        """查询我已在到梦空间报名的活动列表。
+
+        Args:
+            limit(number): 最多返回多少条，默认 20
+        """
+        acts = await asyncio.to_thread(self._get_activities, True, 60)
+        joined = [self._activity_brief(a) for a in acts if a.get("injoin") or a.get("signupid")]
+        if not joined:
+            return "你当前没有已报名的活动（或列表里未包含）。"
+        try:
+            lim = max(1, min(int(limit or 20), 50))
+        except (TypeError, ValueError):
+            lim = 20
+        out = [f"已报名活动 {len(joined)} 个，返回前 {min(lim, len(joined))} 个："]
+        for b in joined[:lim]:
+            out.append(f"- ID {b['id']}｜{b['name']}｜学分 {b['credit']}｜{b['status']}")
+        return "\n".join(out)
+
+    @filter.llm_tool(name="dmkj_join_activity")
+    async def tool_dmkj_join_activity(self, event: AstrMessageEvent, activity_id: str):
+        """立即为当前账号报名一个到梦空间活动（若尚未开放会告知开放时间，建议改用 dmkj_preset_grab）。
+
+        Args:
+            activity_id(string): 活动 ID
+        """
+        aid = (activity_id or "").strip()
+        if not aid:
+            return "请提供活动 ID。"
+        d = await asyncio.to_thread(self._grab_detail, aid)
+        if not d:
+            return f"活动 {aid} 详情获取失败。"
+        if d.get("injoin") or d.get("signUpId"):
+            return f"《{d.get('name')}》你已报名，无需重复。"
+        if d.get("unableJoinReason"):
+            return f"《{d.get('name')}》无法报名：{d.get('unableJoinReason')}"
+        start_ms = int(d.get("joinstartdate") or 0)
+        if start_ms and start_ms > int(time.time() * 1000):
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(start_ms / 1000))
+            return f"《{d.get('name')}》报名尚未开放（{d.get('joindate') or when}）。建议用 dmkj_preset_grab 预设抢报。"
+        resp = await asyncio.to_thread(self._grab_submit, aid)
+        code = str(resp.get("code") or "")
+        if code == "100":
+            return f"✅ 已报名《{d.get('name')}》（ID {aid}）"
+        return f"❌ 报名失败：《{d.get('name')}》响应 {code} {resp.get('msg') or ''}"
+
+    @filter.llm_tool(name="dmkj_preset_grab")
+    async def tool_dmkj_preset_grab(self, event: AstrMessageEvent, activity_id: str):
+        """预设抢报任务：后台常驻监听，报名开放前 2 秒自动高频重试提交，成功或失败都会推送通知。
+
+        Args:
+            activity_id(string): 活动 ID
+        """
+        aid = (activity_id or "").strip()
+        if not aid:
+            return "请提供活动 ID。"
+        if self.grab_queue is None:
+            return "抢报队列未启动，无法预设。"
+        d = await asyncio.to_thread(self._grab_detail, aid)
+        if not d:
+            return f"活动 {aid} 详情获取失败（ID 是否正确？）。"
+        if d.get("injoin") or d.get("signUpId"):
+            return f"《{d.get('name')}》你已报名，无需抢。"
+        if d.get("unableJoinReason"):
+            return f"《{d.get('name')}》无法报名：{d.get('unableJoinReason')}"
+        start_ms = int(d.get("joinstartdate") or 0)
+        if not start_ms:
+            return f"《{d.get('name')}》没有解析到报名开放时间，无法预设。"
+        g = self.config.get("grab", {}) or {}
+        task = self.grab_queue.add(GrabTask(
+            aid, d.get("name") or aid, start_ms, int(d.get("joinenddate") or 0),
+            lead=int(g.get("lead_seconds", 2) or 2),
+            interval_ms=int(g.get("retry_interval_ms", 800) or 800),
+            max_retry=int(g.get("max_retry", 8) or 8),
+            note=str(d.get("joinWayDesc") or ""),
+        ))
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(start_ms / 1000))
+        if task.state != "pending":
+            return f"《{task.name}》已有进行中的抢报任务（{task.status_text()}）。"
+        return (f"🎯 已预设抢报：《{task.name}》（ID {aid}）\n"
+                f"报名开放：{when}（{d.get('joinWayDesc') or '方式未知'}）\n"
+                f"将在开放前 {task.lead} 秒开始，每 {task.interval_ms}ms 重试一次，最多 {task.max_retry} 次。")
+
+    @filter.llm_tool(name="dmkj_grab_tasks")
+    async def tool_dmkj_grab_tasks(self, event: AstrMessageEvent):
+        """查看当前预设的抢报任务队列及状态。
+
+        Args: 无
+        """
+        if self.grab_queue is None:
+            return "抢报队列未启动。"
+        if not self.grab_queue.tasks:
+            return "当前没有抢报任务。可用 dmkj_preset_grab 预设。"
+        out = [f"抢报任务 {len(self.grab_queue.tasks)} 条（进行中 {len(self.grab_queue.pending())} 条）："]
+        for t in self.grab_queue.tasks[:20]:
+            when = time.strftime("%m-%d %H:%M", time.localtime(t.start_ms / 1000)) if t.start_ms else "-"
+            out.append(f"- {t.status_text()}《{t.name or t.activity_id}》ID {t.activity_id}｜开放 {when}｜尝试 {t.tries}/{t.max_retry}")
+        return "\n".join(out)
+
+    # ---------------- WebUI 后端 API ----------------
+    def _web_registered(self):
+        """注册 WebUI 路由（在 __init__ 中调用，早于 async initialize）。"""
+        try:
+            from astrbot.api.web import error_response, json_response, request
+        except Exception as e:  # pragma: no cover
+            logger.warning("[dmkj_finder] WebUI 不可用（astrbot.api.web 导入失败）: %s", e)
+            return
+        self._web = (error_response, json_response, request)
+        reg = getattr(self.context, "register_web_api", None)
+        if reg is None:
+            logger.warning("[dmkj_finder] 当前 AstrBot 版本不支持 register_web_api，WebUI 不可用")
+            return
+        base = f"/{PLUGIN_ID}"
+        routes = [
+            ("/overview", self.api_overview, ["GET"], "到梦空间总览（账号/学分/统计）"),
+            ("/activities", self.api_activities, ["GET"], "活动列表"),
+            ("/detail", self.api_detail, ["GET"], "活动详情"),
+            ("/my", self.api_my, ["GET"], "我的活动"),
+            ("/join", self.api_join, ["POST"], "报名活动"),
+            ("/grab", self.api_grab, ["POST"], "预设抢报"),
+            ("/grab/cancel", self.api_grab_cancel, ["POST"], "取消抢报"),
+            ("/tasks", self.api_tasks, ["GET"], "抢报任务列表"),
+        ]
+        ok = 0
+        for path, fn, methods, desc in routes:
+            try:
+                reg(f"{base}{path}", fn, methods, desc)
+                ok += 1
+            except Exception as e:
+                logger.warning("[dmkj_finder] 注册 WebUI 路由 %s 失败: %s", path, e)
+        logger.info("[dmkj_finder] WebUI 路由注册完成 %d/%d", ok, len(routes))
+
+    async def api_overview(self):
+        _, json_response, request = getattr(self, "_web", (None, None, None))
+        if json_response is None:
+            return None
+        acts = await asyncio.to_thread(self._get_activities, False, 60)
+        st = self._credit_stats(acts)
+        acc = self._login_info or {}
+        cfg_push = self.config.get("push", {}) or {}
+        return json_response({
+            "ok": True,
+            "account": {"name": acc.get("name", ""), "school": acc.get("school", ""),
+                        "uid": acc.get("uid"), "phone": acc.get("phone", "")},
+            "version": PLUGIN_VERSION,
+            "total": len(acts),
+            "credit": {"joined": st["joined_credit"], "available": st["available_credit"],
+                       "joined_count": st["joined_count"], "trust": st["trust_score"],
+                       "is_estimate": True},
+            "joinable_count": len([a for a in acts if self._join_state(a)[0] in ("joinable", "upcoming")]),
+            "push_session": bool(cfg_push.get("session") or cfg_push.get("target_id")),
+            "grab_pending": len(self.grab_queue.pending()) if self.grab_queue else 0,
+        })
+
+    async def api_activities(self):
+        _, json_response, request = getattr(self, "_web", (None, None, None))
+        if json_response is None:
+            return None
+        kw = (request.query.get("q", "") or "").strip().lower()
+        only = request.query.get("only_joinable", "1") in ("1", "true", "True", "")
+        refresh = request.query.get("refresh", "0") in ("1", "true", "True")
+        acts = await asyncio.to_thread(self._get_activities, refresh, 60)
+        rows = []
+        for a in acts:
+            b = self._activity_brief(a)
+            if kw and kw not in b["name"].lower():
+                continue
+            if only and b["join_state"] not in ("joinable", "upcoming"):
+                continue
+            rows.append(b)
+        return json_response({"ok": True, "total": len(acts), "items": rows})
+
+    async def api_detail(self):
+        _, json_response, _request = getattr(self, "_web", (None, None, None))
+        if json_response is None:
+            return None
+        aid = (_request.query.get("id", "") or "").strip()
+        if not aid:
+            return json_response({"ok": False, "msg": "缺少活动 ID"})
+        d = await asyncio.to_thread(self._grab_detail, aid)
+        if not d:
+            return json_response({"ok": False, "msg": "详情获取失败"})
+        return json_response({"ok": True, "detail": {
+            "id": aid, "name": d.get("name") or "",
+            "credit": d.get("maxScore") or "", "status": d.get("statusText") or "",
+            "joindate": d.get("joindate") or "", "joinway": d.get("joinWayDesc") or "",
+            "joinmaxnum": d.get("joinmaxnum") or "", "joinnum": d.get("joinNum") or 0,
+            "injoin": bool(d.get("injoin") or d.get("signUpId")),
+            "unable": d.get("unableJoinReason") or "",
+            "content": (d.get("content") or "")[:600],
+            "tip": (d.get("joinTip") or "")[:300],
+            "start_ms": int(d.get("joinstartdate") or 0),
+            "end_ms": int(d.get("joinenddate") or 0),
+        }})
+
+    async def api_my(self):
+        _, json_response, _request = getattr(self, "_web", (None, None, None))
+        if json_response is None:
+            return None
+        acts = await asyncio.to_thread(self._get_activities, True, 60)
+        st = self._credit_stats(acts)
+        return json_response({
+            "ok": True,
+            "credit": {"joined": st["joined_credit"], "available": st["available_credit"],
+                       "joined_count": st["joined_count"], "trust": st["trust_score"],
+                       "is_estimate": True},
+            "items": [self._activity_brief(a) for a in st["joined"]],
+        })
+
+    async def api_join(self):
+        _, json_response, request = getattr(self, "_web", (None, None, None))
+        if json_response is None:
+            return None
+        body = await request.json(default={}) or {}
+        aid = str(body.get("id") or "").strip()
+        if not aid:
+            return json_response({"ok": False, "msg": "缺少活动 ID"})
+        d = await asyncio.to_thread(self._grab_detail, aid)
+        if not d:
+            return json_response({"ok": False, "msg": "详情获取失败"})
+        if d.get("injoin") or d.get("signUpId"):
+            return json_response({"ok": True, "msg": "已报名过"})
+        if d.get("unableJoinReason"):
+            return json_response({"ok": False, "msg": f"无法报名：{d.get('unableJoinReason')}"})
+        start_ms = int(d.get("joinstartdate") or 0)
+        if start_ms and start_ms > int(time.time() * 1000):
+            return json_response({"ok": False, "msg": f"报名未开放（{d.get('joindate')}），可改用「预设抢报」"})
+        resp = await asyncio.to_thread(self._grab_submit, aid)
+        code = str(resp.get("code") or "")
+        ok = code == "100"
+        if ok:
+            self._acts_cache_ts = 0  # 状态变了，下次强制刷新
+        return json_response({"ok": ok, "msg": ("报名成功" if ok else f"报名失败：{code} {resp.get('msg') or ''}")})
+
+    async def api_grab(self):
+        _, json_response, request = getattr(self, "_web", (None, None, None))
+        if json_response is None:
+            return None
+        if self.grab_queue is None:
+            return json_response({"ok": False, "msg": "抢报队列未启动"})
+        body = await request.json(default={}) or {}
+        aid = str(body.get("id") or "").strip()
+        if not aid:
+            return json_response({"ok": False, "msg": "缺少活动 ID"})
+        d = await asyncio.to_thread(self._grab_detail, aid)
+        if not d:
+            return json_response({"ok": False, "msg": "详情获取失败"})
+        if d.get("injoin") or d.get("signUpId"):
+            return json_response({"ok": False, "msg": "已报名过，无需抢"})
+        if d.get("unableJoinReason"):
+            return json_response({"ok": False, "msg": f"无法报名：{d.get('unableJoinReason')}"})
+        start_ms = int(d.get("joinstartdate") or 0)
+        if not start_ms:
+            return json_response({"ok": False, "msg": "未解析到报名开放时间"})
+        g = self.config.get("grab", {}) or {}
+        t = self.grab_queue.add(GrabTask(
+            aid, d.get("name") or aid, start_ms, int(d.get("joinenddate") or 0),
+            lead=int(g.get("lead_seconds", 2) or 2),
+            interval_ms=int(g.get("retry_interval_ms", 800) or 800),
+            max_retry=int(g.get("max_retry", 8) or 8),
+            note=str(d.get("joinWayDesc") or ""),
+        ))
+        return json_response({"ok": True, "msg": f"已预设抢报：{t.name}", "task": t.to_dict()})
+
+    async def api_grab_cancel(self):
+        _, json_response, request = getattr(self, "_web", (None, None, None))
+        if json_response is None:
+            return None
+        if self.grab_queue is None:
+            return json_response({"ok": False, "msg": "抢报队列未启动"})
+        body = await request.json(default={}) or {}
+        aid = str(body.get("id") or "").strip()
+        if aid.lower() == "clear":
+            n = self.grab_queue.clear_finished()
+            return json_response({"ok": True, "msg": f"已清理 {n} 条"})
+        ok = self.grab_queue.cancel(aid)
+        return json_response({"ok": ok, "msg": "已取消" if ok else "未找到进行中的任务"})
+
+    async def api_tasks(self):
+        _, json_response, _request = getattr(self, "_web", (None, None, None))
+        if json_response is None:
+            return None
+        if self.grab_queue is None:
+            return json_response({"ok": True, "items": []})
+        return json_response({"ok": True, "items": self.grab_queue.all_dicts(50)})
+

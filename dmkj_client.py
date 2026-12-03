@@ -147,10 +147,46 @@ class DmkjClient:
                 "activityId": it.get("activityId"),
                 "name": it.get("name"),
                 "statusText": it.get("statusText"),
+                "status": str(it.get("status") or ""),
                 "activitytime": it.get("activitytime"),
                 "credit": it.get("maxScore"),
+                "imageUrl": it.get("imageUrl") or "",
+                "catalog": it.get("catalog2name") or "",
+                "boutique": bool(it.get("boutique")),
             })
         return out
+
+    def list_activities_page(self, ctx: dict, search: dict = None) -> dict:
+        """分页查询列表，返回 {list, total, haveMore}（WebUI 列表用）。"""
+        search = search or {}
+        biz = {
+            "joinStartTime": "", "startTime": "", "endTime": "",
+            "joinFlag": search.get("join_flag", ""),
+            "collegeFlag": search.get("college_flag", ""),
+            "catalogId": search.get("catalog_id", ""),
+            "joinEndTime": "", "specialFlag": "",
+            "status": search.get("status", ""),
+            "keyword": search.get("keyword", ""),
+            "sort": "", "page": str(search.get("page", 1)),
+            "catalogId2": search.get("catalog_id2", ""),
+            "level": search.get("level", ""),
+        }
+        j = self._post("activity/activities", biz, ctx)
+        d = j.get("data") or {}
+        out = []
+        for it in d.get("list") or []:
+            out.append({
+                "activityId": it.get("activityId"),
+                "name": it.get("name"),
+                "statusText": it.get("statusText"),
+                "status": str(it.get("status") or ""),
+                "activitytime": it.get("activitytime"),
+                "credit": it.get("maxScore"),
+                "imageUrl": it.get("imageUrl") or "",
+                "catalog": it.get("catalog2name") or "",
+                "boutique": bool(it.get("boutique")),
+            })
+        return {"list": out, "total": d.get("total") or 0, "haveMore": bool(d.get("haveMore"))}
 
     def get_detail(self, ctx: dict, activity_id):
         biz = {"activityId": activity_id}

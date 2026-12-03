@@ -26,6 +26,12 @@
   **再推送推荐的（高性价比）活动**；之后正常轮询只推**真正新增且高性价比**的活动。
   可用 `/dmkj scan`（别名 `/dmkj pushall`）手动触发，也可在配置里关掉（`startup_push=false`）。
 - **个人微信 / 群推送**：复制会话标识即可接收，支持个人微信与 QQ。
+- **只推「能报名」的活动（v1.1.0）**：自动过滤已报名、已截止、已报满、被院系/年级限制的活动
+  （实测到梦空间约 2/3 活动会因限制不可报，过滤后推送噪音大幅下降）。可用 `push.only_joinable` 关闭。
+- **抢报功能（v1.1.0）**：`/dmkj grab <活动ID>` 预设抢报，报名开放前 2 秒开始高频重试提交，成功/失败都推送。
+- **抢报队列（v1.2.0）**：抢报任务持久化到 `grab_tasks.json`，插件重启不丢；用 `/dmkj tasks` 查看、`/dmkj cancel` 取消。
+- **LLM Tool（v1.2.0）**：把到梦空间能力暴露给 AI，可直接用自然语言查询活动、查学分、报名、预设抢报。
+- **WebUI 页面（v1.2.0）**：类到梦空间 App 的插件页面，看学分/诚信分、活动列表、我的活动，一键报名 / 预设抢报。
 
 ---
 
@@ -59,6 +65,12 @@
 | `push.as_image` | bool | 推荐较多时用长图卡片推送（默认 `true`；依赖 AstrBot 文转图服务，失败自动回退文本） |
 | `push.image_min` | int | 推荐条数 ≥ 此值才用长图，否则用文本（默认 `6`） |
 | `push.platform_id` / `push.target_id` / `push.is_group` | string/bool | 备选：仅 QQ（aiocqhttp）可用，填 QQ 号 / 群号 |
+| `push.send_gap` | int | 同一轮多条推送之间的间隔（秒），默认 `3`；微信 iLink 有突发频控，别调太小 |
+| `push.send_backoff` | int | 发送失败后的退避秒数，默认 `15`（最小 5） |
+| `push.only_joinable` | bool | 只推可报名（规划中/报名中、未满、未报名、无院系限制）的活动，默认 `true` |
+| `grab.lead_seconds` | int | 抢报提前量（秒），默认 `2`（开放前 2 秒开始尝试） |
+| `grab.retry_interval_ms` | int | 抢报重试间隔（毫秒），默认 `800` |
+| `grab.max_retry` | int | 抢报最多重试次数，默认 `8` |
 
 ### 设置推送目标（必需，否则完全不推送）
 
@@ -92,8 +104,59 @@
 | `/dmkj scan`（别名 `/dmkj pushall`） | 立即做一次全量扫描：总结所有活动并推送推荐的（忽略去重） |
 | `/dmkj status` | 查看运行状态：模式、上次评分方式、已记录活动数、上次轮询时间、开机总结是否完成、最后错误 |
 | `/dmkj image` | 测试长图链路：渲染一张样例长图直接发到**当前会话**（不占用 push.session），并回复渲染方式（t2i / 本地 Pillow） |
-| `/dmkj grab <活动ID>` | 抢报名：插件在报名开放前 `grab.lead_seconds`（默认 2s）开始，每 `grab.retry_interval_ms`（默认 800ms）重试，最多 `grab.max_retry`（默认 8）次；结果推送到配置会话 |
+| `/dmkj grab <活动ID>` | **预设抢报**：把活动加入抢报队列（持久化，重启不丢）。报名开放前 `grab.lead_seconds`（默认 2s）开始，每 `grab.retry_interval_ms`（默认 800ms）重试，最多 `grab.max_retry`（默认 8）次；结果推送到配置会话 |
+| `/dmkj tasks` | 查看抢报任务队列及状态（待开放 / 抢报中 / 已抢到 / 失败 / 过期） |
+| `/dmkj cancel <活动ID>` | 取消某个进行中的抢报任务；`/dmkj cancel clear` 清理所有已结束任务 |
 | `/dmkj session` | 打印当前会话标识 `unified_msg_origin`，复制到 `push.session` 即可收推送 |
+
+---
+
+## LLM Tool（v1.2.0）
+
+插件注册了 6 个 LLM Tool，AI 可在对话中直接调用（需在 AstrBot 里为对应会话开启工具调用）：
+
+| Tool | 参数 | 作用 |
+| --- | --- | --- |
+| `dmkj_search_activities` | `keyword`、`only_joinable`、`limit` | 查询活动列表，默认只返回能报名/即将开放的 |
+| `dmkj_activity_detail` | `activity_id` | 单个活动详情（简介、报名时间、方式、名额、能否报名） |
+| `dmkj_my_credit` | 无 | 学分 / 诚信分 / 可争取学分（**推算值**） |
+| `dmkj_my_activities` | `limit` | 我已报名的活动列表 |
+| `dmkj_join_activity` | `activity_id` | 立即报名（未开放时提示改用预设抢报） |
+| `dmkj_preset_grab` | `activity_id` | 预设抢报任务 |
+| `dmkj_grab_tasks` | 无 | 查看抢报队列状态 |
+
+对话示例：
+
+> 「帮我看看到梦空间有没有讲座类的活动」
+> 「我这学期到梦空间拿了多少学分」
+> 「把 1234568 这个活动设成到点抢报」
+
+### ⚠️ 学分 / 诚信分是推算值
+
+到梦空间 App 的学分、诚信分接口**未公开**（实测 24 个候选端点全部失败，服务端对未知路由返回
+`11002` 或「请升级至最新版本使用」），因此本插件不具备读取这两个数字的能力。当前展示的数值按真实活动数据推算：
+
+- **已得学分** = 已报名活动（`injoin` / `signUpId`）的学分之和
+- **可争取学分** = 当前可报名 / 即将开放且未报名活动的学分之和
+- **诚信分** = 固定 100（诚信分由签到/爽约影响，本地无法观测）
+
+界面与 LLM 输出中均标注为「推算」。如后续抓到真实端点再切换为真实读取。
+
+---
+
+## WebUI 页面（v1.2.0）
+
+插件自带一个类到梦空间 App 的页面，在 AstrBot WebUI 的插件详情里点开「到梦空间」即可。
+
+- 顶部：账号（姓名 / 学校 / 脱敏手机）+ 三个数字块（已得学分 / 可争取学分 / 诚信分）
+- **活动列表**：搜索、只显示可报名、状态标签（可报名 / 待开放 / 不可报名 / 已报名）、「立即报名」「预设抢报」按钮
+- **我的活动**：学分汇总 + 已报名活动列表
+- **抢报任务**：任务状态、尝试次数、取消任务、清理已结束
+- 跟随 AstrBot 明暗主题（`html[data-theme]`）
+
+后端路由（`context.register_web_api`，前缀 `/astrbot_plugin_dmkj_finder`）：
+`GET /overview`、`GET /activities`、`GET /detail`、`GET /my`、`GET /tasks`、
+`POST /join`、`POST /grab`、`POST /grab/cancel`。
 
 ---
 
@@ -177,12 +240,17 @@
 - **微信推送报 `weixin_oc ... ret=-2, errmsg=prepare failed`**：这是微信 iLink 个人号通道的**突发频控惩罚**（约 5~6 条/窗口；惩罚期内继续发送会**延长**惩罚）或会话未激活。已内置防护：同一轮推送的多条消息间隔 `push.send_gap`（默认 3s），发送失败后退避 `push.send_backoff`（默认 15s）再重试，连续失败 2 次自动止损（避免热重试延长惩罚）。**恢复方法：给机器人发一条任意消息**（入站消息会立即激活会话），然后等下一轮轮询或发 `/dmkj now`。
 - **推送/频控相关可调参数**：`push.send_gap`（消息间隔）、`push.send_backoff`（失败退避秒数）。若你的通道是 QQ（aiocqhttp）等无频控平台，保持默认即可。
 - **只能推送「可报名」的活动**：默认 `push.only_joinable=true`，会过滤掉**已报名 / 报名已截止 / 名额已满 / 院系年级不符（`unableJoinReason`）**的活动。实际使用中这一项过滤掉的比例很高（同一批 14 条活动里有 12 条因"不在活动规定的院系内"被过滤），如想看全部活动把该项设为 `false`。
-- **抢报名（`/dmkj grab`）说明与风险**：
+- **抢报名（`/dmkj grab`、WebUI 预设抢报、LLM Tool `dmkj_preset_grab`）说明与风险**：
   - **只由你手动触发**，轮询绝不会自动提交报名，避免误报或刷票。
   - 会先校验：已报名 / 有 `unableJoinReason`（院系不符）会**直接拒绝**，不会盲发请求。
   - **评审制活动（`joinWayDesc` 含"评审制"）抢了也没用**——录取由负责人审核决定，与报名先后无关；只有**报名制（先到先得）**才值得抢。
   - **平台规则风险**：到梦空间是学校官方平台，自动化高频报名请求可能触发风控、扣诚信分甚至封号。请自行评估，建议保持默认的 800ms 间隔，不要调得过小、不要同时抢多个活动。
   - 若报名需要填写表单选项（`data`），当前提交空数组，部分活动可能因表单校验失败而报错。
+  - **v1.2.0 起改为队列模式**：任务落盘到 `grab_tasks.json`，插件重启后继续有效。若任务已过期（报名截止）会标记 `已过期` 并推送提醒，不会静默丢弃。
+- **WebUI 页面打不开 / 空白**：
+  - 页面需在 AstrBot WebUI 内打开（受限 iframe），**直接双击 HTML 文件不工作**（拿不到 `AstrBotPluginView` 桥接）。
+  - 若 AstrBot 版本过旧没有 `register_web_api`，插件启动日志会打印「不支持 register_web_api，WebUI 不可用」，此时功能（指令、推送、LLM Tool）不受影响。
+  - 页面数据来自活动列表缓存（3 分钟），刚报名完可能短暂显示旧状态，点「刷新」即可。
 
 ---
 
@@ -190,12 +258,16 @@
 
 ```
 astrbot_plugin_dmkj_finder/
-├── main.py            # 插件主体：定时轮询 / 推送 / 指令
+├── main.py            # 插件主体：定时轮询 / 推送 / 指令 / LLM Tool / WebUI API
 ├── analyzer.py        # 评分（AI 批量 + 规则兜底）
-├── dmkj_client.py     # 到梦空间 v6 客户端（登录 / 列表 / 详情）
+├── dmkj_client.py     # 到梦空间 v6 客户端（登录 / 列表 / 详情 / 报名）
+├── grab_queue.py      # 抢报任务队列（持久化 + 后台 worker）
 ├── seen_store.py      # 持久化去重
+├── card_render.py     # 本地 Pillow 长图渲染
+├── views/dmkj/index.html  # WebUI 页面
+├── .astrbot-plugin/i18n/zh-CN.json  # 页面标题
 ├── _conf_schema.json  # 配置项定义
 ├── metadata.yaml
-├── requirements.txt   # requests, pycryptodome
+├── requirements.txt   # requests, pycryptodome, Pillow
 └── README.md
 ```

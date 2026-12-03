@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>到梦空间</title>
+<style>
+:root{
+  --bg:#f3f6fb; --card:#ffffff; --fg:#1b2430; --sub:#6b7787;
+  --line:#e3e9f2; --primary:#2f5a8f; --primary-2:#4681c4;
+  --star:#d9822b; --ok:#2e8b57; --warn:#c9563f; --chip:#eef3fa;
+  --shadow:0 2px 10px rgba(31,60,100,.06);
+}
+html[data-theme="dark"]{
+  --bg:#12161c; --card:#1a212a; --fg:#e8eef6; --sub:#8e9cae;
+  --line:#28313d; --primary:#4a7fc1; --primary-2:#5c93d6;
+  --star:#e0954a; --ok:#4fae7c; --warn:#d96a52; --chip:#212a35;
+  --shadow:0 2px 10px rgba(0,0,0,.35);
+}
+*{box-sizing:border-box}
+html,body{max-width:100%;overflow-x:hidden}
+body{
+  margin:0; background:var(--bg); color:var(--fg);
+  font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+  font-size:14px; line-height:1.55; -webkit-font-smoothing:antialiased;
+}
+a{color:var(--primary-2);text-decoration:none}
+.wrap{max-width:960px;margin:0 auto;padding:16px 14px 90px;overflow-x:hidden}
+
+/* 顶部 */
+.hero{
+  background:var(--primary); color:#fff; border-radius:16px;
+  padding:16px 18px; box-shadow:var(--shadow);
+}
+.hero .row1{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.hero h1{margin:0;font-size:17px;font-weight:600;letter-spacing:.5px}
+.hero .ver{font-size:11px;opacity:.7}
+.hero .who{margin-top:6px;font-size:12px;opacity:.9}
+.hero .who span{opacity:.7}
+
+/* 学分三宫格 */
+.tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:14px}
+.tile{background:rgba(255,255,255,.14);border-radius:12px;padding:10px 6px;text-align:center}
+.tile .n{font-size:20px;font-weight:700;line-height:1.2}
+.tile .l{font-size:11px;opacity:.85;margin-top:2px}
+.tile .est{font-size:9px;opacity:.6}
+
+/* Tab */
+.tabs{display:flex;gap:6px;margin:16px 0 12px;background:var(--chip);padding:4px;border-radius:12px;overflow:hidden}
+.tab{
+  flex:1 1 0;min-width:0;text-align:center;padding:8px 2px;border-radius:9px;font-size:13px;
+  color:var(--sub);cursor:pointer;user-select:none;border:none;background:none;
+  font-family:inherit;white-space:nowrap;
+}
+.tab.on{background:var(--card);color:var(--primary);font-weight:600;box-shadow:var(--shadow)}
+html[data-theme="dark"] .tab.on{color:var(--primary-2)}
+
+/* 搜索条 */
+.tools{display:flex;gap:8px;margin-bottom:12px}
+input[type=text]{
+  flex:1;padding:9px 12px;border:1px solid var(--line);border-radius:10px;
+  background:var(--card);color:var(--fg);font-size:13px;font-family:inherit;outline:none;
+}
+input[type=text]:focus{border-color:var(--primary-2)}
+.btn{
+  padding:9px 14px;border:1px solid var(--line);border-radius:10px;background:var(--card);
+  color:var(--fg);font-size:13px;cursor:pointer;font-family:inherit;white-space:nowrap;
+}
+.btn:active{opacity:.7}
+.btn.primary{background:var(--primary);border-color:var(--primary);color:#fff}
+.btn.ghost{background:transparent}
+
+/* 活动卡 */
+.card{
+  background:var(--card);border-radius:14px;padding:13px 15px;margin-bottom:10px;
+  border:1px solid var(--line);box-shadow:var(--shadow);
+}
+.card .top{display:flex;gap:10px;align-items:flex-start}
+.card .name{flex:1;font-size:14.5px;font-weight:600;line-height:1.45}
+.tag{
+  font-size:11px;padding:1.5px 8px;border-radius:8px;white-space:nowrap;
+  background:var(--chip);color:var(--sub);
+}
+.tag.hot{background:rgba(217,130,43,.14);color:var(--star)}
+.tag.ok{background:rgba(46,139,87,.14);color:var(--ok)}
+.tag.no{background:rgba(201,86,63,.13);color:var(--warn)}
+.meta{font-size:12px;color:var(--sub);margin-top:7px;display:flex;flex-wrap:wrap;gap:4px 14px;overflow-wrap:anywhere}
+.meta b{color:var(--fg);font-weight:600}
+.meta span{max-width:100%}
+.acts{display:flex;gap:8px;margin-top:11px;flex-wrap:wrap}
+.acts .btn{flex:1 1 0;min-width:0;padding:7px 10px;font-size:12.5px;text-align:center;overflow:hidden;text-overflow:ellipsis}
+.btn[disabled]{opacity:.45;cursor:not-allowed}
+.empty{text-align:center;color:var(--sub);padding:44px 0;font-size:13px}
+.loading{text-align:center;color:var(--sub);padding:34px 0;font-size:13px}
+
+/* toast */
+#toast{
+  position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(20px);
+  background:#1b2430;color:#fff;padding:10px 18px;border-radius:10px;font-size:13px;
+  opacity:0;pointer-events:none;transition:.22s;z-index:99;max-width:86vw;text-align:center;
+}
+#toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.pill{display:inline-block;font-size:11px;color:var(--sub);margin-left:6px}
+.hr{height:1px;background:var(--line);margin:14px 0}
+.foot{text-align:center;color:var(--sub);font-size:11px;margin-top:18px;line-height:1.7}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <div class="row1">
+      <h1>到梦空间</h1>
+      <div class="ver" id="ver"></div>
+    </div>
+    <div class="who" id="who">加载中…</div>
+    <div class="tiles">
+      <div class="tile"><div class="n" id="tCredit">-</div><div class="l">已得学分</div><div class="est">推算</div></div>
+      <div class="tile"><div class="n" id="tAvail">-</div><div class="l">可争取学分</div><div class="est">推算</div></div>
+      <div class="tile"><div class="n" id="tTrust">-</div><div class="l">诚信分</div><div class="est">推算</div></div>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <button class="tab on" data-tab="list">活动列表</button>
+    <button class="tab" data-tab="mine">我的活动</button>
+    <button class="tab" data-tab="tasks">抢报任务</button>
+  </div>
+
+  <div id="pane-list">
+    <div class="tools">
+      <input type="text" id="q" placeholder="搜索活动名称…">
+      <button class="btn" id="btnRefresh">刷新</button>
+    </div>
+    <div id="listBox"><div class="loading">加载中…</div></div>
+  </div>
+
+  <div id="pane-mine" style="display:none">
+    <div id="mineBox"><div class="loading">加载中…</div></div>
+  </div>
+
+  <div id="pane-tasks" style="display:none">
+    <div class="tools">
+      <button class="btn" id="btnTaskRefresh">刷新任务</button>
+      <button class="btn ghost" id="btnTaskClear">清理已结束</button>
+    </div>
+    <div id="taskBox"><div class="loading">加载中…</div></div>
+  </div>
+
+  <div class="foot">
+    考试/签到提醒来自到梦空间 App 官方 · 本页面仅做数据展示与操作入口<br>
+    学分与诚信分为按活动数据推算（App 未提供公开接口）
+  </div>
+</div>
+<div id="toast"></div>
+
+<script>
+(function(){
+  var bridge = window.AstrBotPluginView;
+  var BASE = "/astrbot_plugin_dmkj_finder";
+  var state = { tab:"list", items:[], my:null, tasks:[] };
+
+  function $(id){ return document.getElementById(id); }
+  function esc(s){
+    return String(s==null?"":s).replace(/[&<>"']/g, function(c){
+      return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];
+    });
+  }
+  function toast(msg){
+    var t = $("toast"); t.textContent = msg; t.classList.add("show");
+    clearTimeout(t._tm); t._tm = setTimeout(function(){ t.classList.remove("show"); }, 2200);
+  }
+
+  var api = {
+    get: function(path, params){
+      if(!bridge) return Promise.reject(new Error("bridge unavailable"));
+      return bridge.apiGet(BASE + path, params || {});
+    },
+    post: function(path, body){
+      if(!bridge) return Promise.reject(new Error("bridge unavailable"));
+      return bridge.apiPost(BASE + path, body || {});
+    }
+  };
+
+  function stateTag(it){
+    var s = it.join_state, txt, cls = "";
+    if(it.joined){ txt = "已报名"; cls = "ok"; }
+    else if(s === "joinable"){ txt = "可报名"; cls = "hot"; }
+    else if(s === "upcoming"){ txt = "待开放"; cls = "hot"; }
+    else if(s === "full"){ txt = "已满"; cls = "no"; }
+    else if(s === "blocked"){ txt = "不可报名"; cls = "no"; }
+    else if(s === "closed"){ txt = "已截止"; cls = ""; }
+    else { txt = "未知"; }
+    return '<span class="tag '+cls+'">'+txt+'</span>';
+  }
+
+  function card(it, mode){
+    var h = [];
+    h.push('<div class="card"><div class="top">');
+    h.push('<div class="name">'+esc(it.name)+'</div>');
+    h.push(stateTag(it));
+    h.push('</div>');
+    h.push('<div class="meta">');
+    h.push('<span>学分 <b>'+esc(it.credit)+'</b></span>');
+    if(it.status) h.push('<span>'+esc(it.status)+'</span>');
+    if(it.join_date) h.push('<span>报名 '+esc(it.join_date)+'</span>');
+    if(it.join_way) h.push('<span>'+esc(it.join_way)+'</span>');
+    if(it.catalog) h.push('<span>'+esc(it.catalog)+'</span>');
+    h.push('<span class="pill">ID '+esc(it.id)+'</span>');
+    h.push('</div>');
+    if(mode === "list"){
+      h.push('<div class="acts">');
+      if(it.joined){
+        h.push('<button class="btn" disabled>已报名</button>');
+      } else if(it.join_state === "joinable"){
+        h.push('<button class="btn primary" data-act="join" data-id="'+esc(it.id)+'">立即报名</button>');
+        h.push('<button class="btn" data-act="grab" data-id="'+esc(it.id)+'">预设抢报</button>');
+      } else if(it.join_state === "upcoming"){
+        h.push('<button class="btn primary" data-act="grab" data-id="'+esc(it.id)+'">预设抢报</button>');
+        h.push('<button class="btn" disabled>未开放</button>');
+      } else {
+        var why = it.join_note || "不可报名";
+        h.push('<button class="btn" disabled title="'+esc(why)+'">不可报名</button>');
+      }
+      h.push('</div>');
+    }
+    h.push('</div>');
+    return h.join('');
+  }
+
+  function renderOverview(d){
+    $("ver").textContent = "v" + (d.version || "");
+    var a = d.account || {};
+    $("who").innerHTML = esc(a.name || "未登录") + ' <span>·</span> ' + esc(a.school || "-")
+      + (a.phone ? ' <span>·</span> ' + esc(a.phone) : '');
+    var c = d.credit || {};
+    $("tCredit").textContent = (c.joined != null ? c.joined : "-");
+    $("tAvail").textContent = (c.available != null ? c.available : "-");
+    $("tTrust").textContent = (c.trust != null ? c.trust : "-");
+  }
+
+  function loadOverview(){
+    return api.get("/overview").then(renderOverview).catch(function(e){
+      $("who").textContent = "数据加载失败：" + (e && e.message ? e.message : e);
+    });
+  }
+
+  function loadList(){
+    var box = $("listBox");
+    box.innerHTML = '<div class="loading">加载中…</div>';
+    return api.get("/activities", { q: $("q").value || "", only_joinable: 1 }).then(function(r){
+      state.items = (r && r.items) || [];
+      if(!state.items.length){ box.innerHTML = '<div class="empty">没有可报名的活动</div>'; return; }
+      box.innerHTML = state.items.map(function(it){ return card(it, "list"); }).join("");
+    }).catch(function(e){
+      box.innerHTML = '<div class="empty">加载失败：'+esc(e && e.message ? e.message : e)+'</div>';
+    });
+  }
+
+  function loadMine(){
+    var box = $("mineBox");
+    box.innerHTML = '<div class="loading">加载中…</div>';
+    return api.get("/my").then(function(r){
+      var items = (r && r.items) || [];
+      var c = (r && r.credit) || {};
+      var head = '<div class="card"><div class="meta">'
+        + '<span>已得学分 <b>'+esc(c.joined)+'</b></span>'
+        + '<span>已报名 <b>'+esc(c.joined_count)+'</b> 个</span>'
+        + '<span>诚信分 <b>'+esc(c.trust)+'</b>（推算）</span>'
+        + '</div></div>';
+      if(!items.length){ box.innerHTML = head + '<div class="empty">还没有已报名的活动</div>'; return; }
+      box.innerHTML = head + items.map(function(it){ return card(it, "mine"); }).join("");
+    }).catch(function(e){
+      box.innerHTML = '<div class="empty">加载失败：'+esc(e && e.message ? e.message : e)+'</div>';
+    });
+  }
+
+  function pad(n){ return n < 10 ? "0" + n : "" + n; }
+  function fmtWhen(ms){
+    if(!ms) return "-";
+    var d = new Date(ms);
+    return pad(d.getMonth()+1) + "/" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+
+  var ST = { pending:"⏳ 待开放", running:"🎯 抢报中", success:"✅ 已抢到",
+             failed:"❌ 失败", canceled:"🚫 已取消", expired:"⌛ 已过期" };
+
+  function loadTasks(){
+    var box = $("taskBox");
+    box.innerHTML = '<div class="loading">加载中…</div>';
+    return api.get("/tasks").then(function(r){
+      var items = (r && r.items) || [];
+      state.tasks = items;
+      if(!items.length){ box.innerHTML = '<div class="empty">暂无抢报任务</div>'; return; }
+      box.innerHTML = items.map(function(t){
+        var when = fmtWhen(t.start_ms);
+        var live = (t.state === "pending" || t.state === "running");
+        return '<div class="card"><div class="top">'
+          + '<div class="name">'+esc(t.name || t.activity_id)+'</div>'
+          + '<span class="tag">'+esc(ST[t.state] || t.state)+'</span></div>'
+          + '<div class="meta"><span>开放 '+esc(when)+'</span>'
+          + '<span>尝试 <b>'+esc(t.tries)+'/'+esc(t.max_retry)+'</b></span>'
+          + '<span class="pill">ID '+esc(t.activity_id)+'</span></div>'
+          + (t.last_msg ? '<div class="meta" style="margin-top:4px"><span>'+esc(t.last_msg)+'</span></div>' : '')
+          + (live ? '<div class="acts"><button class="btn ghost" data-act="cancel" data-id="'+esc(t.activity_id)+'">取消任务</button></div>' : '')
+          + '</div>';
+      }).join("");
+    }).catch(function(e){
+      box.innerHTML = '<div class="empty">加载失败：'+esc(e && e.message ? e.message : e)+'</div>';
+    });
+  }
+
+  function doJoin(id){
+    toast("正在报名…");
+    api.post("/join", { id: id }).then(function(r){
+      toast((r && r.msg) || (r && r.ok ? "报名成功" : "报名失败"));
+      if(r && r.ok){ loadList(); loadOverview(); }
+    }).catch(function(e){ toast("报名失败：" + (e && e.message ? e.message : e)); });
+  }
+
+  function doGrab(id){
+    toast("正在预设抢报…");
+    api.post("/grab", { id: id }).then(function(r){
+      toast((r && r.msg) || "已提交");
+      if(r && r.ok){ loadTasks(); loadOverview(); }
+    }).catch(function(e){ toast("预设失败：" + (e && e.message ? e.message : e)); });
+  }
+
+  function doCancel(id){
+    api.post("/grab/cancel", { id: id }).then(function(r){
+      toast((r && r.msg) || "已取消"); loadTasks(); loadOverview();
+    }).catch(function(e){ toast("取消失败：" + (e && e.message ? e.message : e)); });
+  }
+
+  document.addEventListener("click", function(ev){
+    var b = ev.target.closest("[data-act]");
+    if(!b) return;
+    var act = b.getAttribute("data-act"), id = b.getAttribute("data-id");
+    if(!id) return;
+    if(act === "join") doJoin(id);
+    else if(act === "grab") doGrab(id);
+    else if(act === "cancel") doCancel(id);
+  });
+
+  // Tab 切换
+  Array.prototype.forEach.call(document.querySelectorAll(".tab"), function(t){
+    t.addEventListener("click", function(){
+      Array.prototype.forEach.call(document.querySelectorAll(".tab"), function(x){ x.classList.remove("on"); });
+      t.classList.add("on");
+      var name = t.getAttribute("data-tab");
+      state.tab = name;
+      $("pane-list").style.display  = name === "list"  ? "" : "none";
+      $("pane-mine").style.display  = name === "mine"  ? "" : "none";
+      $("pane-tasks").style.display = name === "tasks" ? "" : "none";
+      if(name === "mine") loadMine();
+      if(name === "tasks") loadTasks();
+    });
+  });
+
+  $("btnRefresh").addEventListener("click", function(){ loadList(); loadOverview(); });
+  $("btnTaskRefresh").addEventListener("click", loadTasks);
+  $("btnTaskClear").addEventListener("click", function(){
+    api.post("/grab/cancel", { id: "clear" }).then(function(r){
+      toast((r && r.msg) || "已清理"); loadTasks();
+    }).catch(function(e){ toast("失败：" + (e && e.message ? e.message : e)); });
+  });
+  var qTimer = null;
+  $("q").addEventListener("input", function(){
+    clearTimeout(qTimer); qTimer = setTimeout(loadList, 350);
+  });
+
+  // 主题同步（宿主会设置 html[data-theme]）
+  function start(){
+    loadOverview();
+    loadList();
+    setInterval(function(){
+      if(state.tab === "tasks") loadTasks();
+    }, 15000);
+  }
+  if(bridge && bridge.ready){
+    bridge.ready().then(start).catch(start);
+  } else {
+    // 非宿主环境（本地直开）时给出提示，但不阻断渲染
+    $("who").textContent = "未检测到宿主桥接（请在 AstrBot 插件页内打开）";
+  }
+})();
+</script>
+</body>
+</html>

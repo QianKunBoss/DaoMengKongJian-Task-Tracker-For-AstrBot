@@ -116,7 +116,7 @@
   },
   "grab": {
     "type": "object",
-    "description": "抢活动（仅由 /dmkj grab 手动触发，轮询不会自动提交报名）",
+    "description": "抢活动（由 /dmkj grab、WebUI 预设抢报或 LLM Tool 手动触发；轮询不会自动提交报名）",
     "items": {
       "lead_seconds": {
         "type": "int",
