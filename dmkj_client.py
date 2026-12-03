@@ -159,6 +159,17 @@ class DmkjClient:
             return None
         return j.get("data") or {}
 
+    # ---------------- 报名（抢活动） ----------------
+
+    def submit_signup(self, ctx: dict, activity_id, data=None):
+        """提交报名。data 通常为报名表单答案列表（无表单填空数组字符串）。"""
+        biz = {
+            "data": str(data if data is not None else []),
+            "remark": "",
+            "activityId": activity_id,
+        }
+        return self._post("signup/submit", biz, ctx)
+
     @staticmethod
     def fetch(cfg: dict):
         """便捷入口：从配置读账号，登录并拉列表。"""

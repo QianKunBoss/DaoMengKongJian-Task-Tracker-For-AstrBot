@@ -87,6 +87,11 @@
         "description": "推送失败后的退避秒数（默认 15；微信 iLink 返回 ret=-2 表示频控惩罚，热重试会延长惩罚）",
         "default": 15
       },
+      "only_joinable": {
+        "type": "bool",
+        "description": "只推送可报名的活动（规划中/报名中、未报满、未报名过、无院系限制），默认 true",
+        "default": true
+      },
       "session": {
         "type": "string",
         "description": "unified_msg_origin 会话标识（在目标群/私聊发 /dmkj session 复制，推荐用这个）",
@@ -106,6 +111,27 @@
         "type": "bool",
         "description": "备选：target_id 是否为群",
         "default": false
+      }
+    }
+  },
+  "grab": {
+    "type": "object",
+    "description": "抢活动（仅由 /dmkj grab 手动触发，轮询不会自动提交报名）",
+    "items": {
+      "lead_seconds": {
+        "type": "int",
+        "description": "报名开放前多少秒开始抢（默认 2）",
+        "default": 2
+      },
+      "retry_interval_ms": {
+        "type": "int",
+        "description": "重试间隔毫秒（默认 800；太小可能触发平台风控）",
+        "default": 800
+      },
+      "max_retry": {
+        "type": "int",
+        "description": "最多重试次数（默认 8）",
+        "default": 8
       }
     }
   }

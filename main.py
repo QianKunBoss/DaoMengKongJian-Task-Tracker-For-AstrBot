@@ -74,7 +74,7 @@ except ImportError:  # pragma: no cover
         render_card = None
 
 PLUGIN_ID = "astrbot_plugin_dmkj_finder"
-PLUGIN_VERSION = "1.0.1"
+PLUGIN_VERSION = "1.1.0"
 
 # 长图卡片模板（Jinja2）：白底 + 钢蓝主色 + 圆角卡片，full_page 截图即为长图
 CARD_TMPL = """<!DOCTYPE html>
@@ -266,6 +266,17 @@ class DmkjFinderPlugin(Star):
                     d = {}
                 b = dict(a)
                 b["excerpt"] = (((d.get("content") or "") + " " + (d.get("joinTip") or ""))[:120]).strip()
+                # 报名相关字段（推送过滤 + 抢报用）
+                b["joindate"] = d.get("joindate") or ""
+                b["joinstartdate"] = d.get("joinstartdate") or 0
+                b["joinenddate"] = d.get("joinenddate") or 0
+                b["joinwaydesc"] = d.get("joinWayDesc") or ""
+                b["joinmaxnum"] = d.get("joinmaxnum") or ""
+                b["join_num"] = d.get("joinNum") or 0
+                b["injoin"] = bool(d.get("injoin"))
+                b["signupid"] = d.get("signUpId") or 0
+                b["activity_status"] = str(d.get("status") or "")
+                b["unable_reason"] = d.get("unableJoinReason") or ""
                 return b
 
             # 并发拉详情（最多 5 并发，兼顾速度与对服务端友好）。无活动时直接返回。
@@ -299,6 +310,22 @@ class DmkjFinderPlugin(Star):
 
         # 推送集合：push_all=True 推全部（手动全量），否则只推评分达阈值的高性价比活动（推荐）。
         to_push = results if push_all else [r for r in results if r.get("push")]
+
+        # 只推「能报名」的活动：规划中/报名中、未报满、未报名、无院系限制拦截
+        filter_join = (self.config.get("push", {}) or {}).get("only_joinable", True)
+        if filter_join and to_push:
+            by_id = {a["activityId"]: a for a in acts}
+            kept, dropped = [], 0
+            for r in to_push:
+                a = by_id.get(r["id"]) or {}
+                state, _note = self._join_state(a)
+                if state in ("joinable", "upcoming"):
+                    kept.append(r)
+                else:
+                    dropped += 1
+            if dropped:
+                logger.info("[dmkj_finder] 🚫 已过滤 %d 条不可报名活动（已报名/已截止/已满/受限）", dropped)
+            to_push = kept
 
         # 组装消息：标题 +（可选）总结所有活动 + 推荐活动明细
         parts = [title]
@@ -466,14 +493,48 @@ class DmkjFinderPlugin(Star):
         return None
 
     # ---------------- 推送 ----------------
+    # ---------------- 报名窗口判定 ----------------
+    def _join_state(self, a: dict):
+        """判定活动报名状态。返回 (state, note)：
+        state ∈ {"joinable", "upcoming", "full", "joined", "closed", "blocked"}
+        """
+        if a.get("injoin") or (a.get("signupid") or 0):
+            return "joined", "已报名"
+        if a.get("unable_reason"):
+            return "blocked", a.get("unable_reason")
+
+        now = int(time.time() * 1000)
+        start = int(a.get("joinstartdate") or 0)
+        end = int(a.get("joinenddate") or 0)
+
+        # 名额是否已满（joinmaxnum 为 "不限" 或数字；join_num 为已报名人数）
+        maxnum_raw = str(a.get("joinmaxnum") or "").strip()
+        join_num = int(a.get("join_num") or 0)
+        if maxnum_raw.isdigit() and join_num >= int(maxnum_raw) and int(maxnum_raw) > 0:
+            return "full", f"名额已满 {join_num}/{maxnum_raw}"
+
+        if end and now > end:
+            return "closed", "报名已结束"
+        if start and now < start:
+            return "upcoming", "待开放"
+        return "joinable", "报名中"
+
+    def _short_joindate(self, a: dict) -> str:
+        """把 joindate 字符串缩短显示。"""
+        s = (a.get("joindate") or "").strip()
+        return s if s else "见活动详情"
+
     def _fmt(self, a: dict, r: dict) -> str:
         name = a.get("name", "")
         credit = a.get("credit")
         t = a.get("activitytime") or a.get("statusText") or ""
+        state, note = self._join_state(a)
+        way = "先到先得" if "报名制" in str(a.get("joinwaydesc") or "") else (
+            "评审制" if "评审制" in str(a.get("joinwaydesc") or "") else "见详情")
         return (
             f"📌 {name}\n"
             f"💯 学分：{credit}　⏰ {t}\n"
-            f"🏷 {r['label']}（{r['score']}分）\n"
+            f"🏷 报名：{note}（{way}）　🕐 {self._short_joindate(a)}\n"
             f"🤖 {r['reason']}\n"
             f"🔗 ID：{a.get('activityId')}"
         )
@@ -700,6 +761,60 @@ class DmkjFinderPlugin(Star):
             else:
                 logger.exception("[dmkj_finder] 推送失败（无 MessageEventResult 可用）: %s", e)
 
+    # ---------------- 抢报（手动指定活动） ----------------
+    async def _grab_activity(self, activity_id, lead: int = 2, interval_ms: int = 800, max_try: int = 8):
+        """到点抢报名。lead 秒前开始，每 interval_ms 重试一次，最多 max_try 次。
+
+        返回 (ok: bool, message: str)。纯手动触发（/dmkj grab），轮询不会自动调用。
+        """
+        if self._client is None or self._ctx is None:
+            # 先登录（复用 _poll_sync 的登录逻辑）
+            await asyncio.to_thread(self._poll_sync, False)
+            if self._client is None or self._ctx is None:
+                return False, "登录失败，无法抢报"
+
+        def _detail():
+            return self._client.get_detail(self._ctx, activity_id) or {}
+
+        d = await asyncio.to_thread(_detail)
+        if not d:
+            return False, f"活动 {activity_id} 详情获取失败（ID 是否正确？）"
+
+        name = d.get("name") or str(activity_id)
+        way_desc = str(d.get("joinWayDesc") or "")
+        way = "报名制（先到先得）" if "报名制" in way_desc else (
+            "评审制（按审核录取）" if "评审制" in way_desc else "未知")
+        if d.get("injoin") or d.get("signUpId"):
+            return True, f"《{name}》你已经报过名了，无需抢"
+        if d.get("unableJoinReason"):
+            return False, f"《{name}》无法报名：{d.get('unableJoinReason')}"
+
+        start_ms = int(d.get("joinstartdate") or 0)
+        now_ms = int(time.time() * 1000)
+        wait_ms = start_ms - now_ms - lead * 1000
+        if start_ms and wait_ms > 0:
+            logger.info("[dmkj_finder] ⏳ 抢报排队：《%s》将于 %s 开放，等待 %.1f 秒",
+                        name, d.get("joindate"), wait_ms / 1000)
+            await asyncio.sleep(wait_ms / 1000)
+
+        logger.info("[dmkj_finder] 🎯 开始抢报《%s》（%s，最多试 %d 次）", name, way, max_try)
+        last_msg = ""
+        for i in range(1, max_try + 1):
+            try:
+                resp = await asyncio.to_thread(self._client.submit_signup, self._ctx, activity_id)
+            except Exception as e:
+                resp = {"code": "err", "msg": str(e)}
+            code = str(resp.get("code") or "")
+            msg = str(resp.get("msg") or "")
+            if code == "100":
+                logger.info("[dmkj_finder] ✅ 抢报成功：《%s》（第 %d 次）", name, i)
+                return True, f"✅ 抢报成功：《{name}》（第 {i} 次尝试）\n{msg}"
+            last_msg = f"{code} {msg}".strip()
+            logger.warning("[dmkj_finder] 第 %d 次抢报未成功：《%s》-> %s", i, name, last_msg)
+            if i < max_try:
+                await asyncio.sleep(interval_ms / 1000)
+        return False, f"❌ 抢报失败：《{name}》（试了 {max_try} 次）\n最后响应：{last_msg}"
+
     # ---------------- 指令 ----------------
     @filter.command_group("dmkj")
     def dmkj(self):
@@ -777,6 +892,34 @@ class DmkjFinderPlugin(Star):
                 f"❌ 长图测试失败（渲染方式：{renderer or '无可用渲染器'}）。"
                 "详情看控制台日志：t2i 与本地 Pillow 都失败时会回退文本。"
             )
+
+    @dmkj.command("grab")
+    async def dmkj_grab(self, event: AstrMessageEvent, activity_id: str = ""):
+        """抢报名（手动指定活动）：/dmkj grab 活动ID  例：/dmkj grab 1234567"""
+        aid = (activity_id or "").strip()
+        if not aid:
+            yield event.plain_result(
+                "用法：/dmkj grab <活动ID>\n"
+                "活动ID 见推送消息里的「🔗 ID：xxxxxxx」\n"
+                "插件会在报名开放前 2 秒开始自动重试提交，结果会推送到本会话。"
+            )
+            return
+
+        grab = self.config.get("grab", {}) or {}
+        lead = int(grab.get("lead_seconds", 2) or 2)
+        interval_ms = int(grab.get("retry_interval_ms", 800) or 800)
+        max_try = int(grab.get("max_retry", 8) or 8)
+
+        yield event.plain_result(f"🎯 已接受抢报任务：活动 {aid}\n到点前 {lead}s 自动开始，最多重试 {max_try} 次")
+        ok, msg = await self._grab_activity(aid, lead=lead, interval_ms=interval_ms, max_try=max_try)
+        # 结果推送到配置的推送会话（能收到未读提醒）
+        push_cfg = self.config.get("push", {}) or {}
+        target_session = push_cfg.get("session") or event.unified_msg_origin
+        try:
+            await self.context.send_message(target_session, MessageChain([Plain(msg)]))
+        except Exception as e:
+            logger.warning("[dmkj_finder] 抢报结果推送失败，改用会话回复: %s", e)
+            yield event.plain_result(msg)
 
     @dmkj.command("session")
     async def dmkj_session(self, event: AstrMessageEvent):
