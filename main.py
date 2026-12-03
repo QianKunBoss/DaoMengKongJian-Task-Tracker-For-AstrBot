@@ -77,7 +77,7 @@ except ImportError:  # pragma: no cover
         render_card = None
 
 PLUGIN_ID = "astrbot_plugin_dmkj_finder"
-PLUGIN_VERSION = "1.3.0"
+PLUGIN_VERSION = "1.3.1"
 
 # ---------------- 同名活动判定 ----------------
 # 到梦空间里同一活动常分多期（「xx讲座第2期」「xx讲座（第二期）」「xx讲座 - 3」），

@@ -34,6 +34,7 @@
   可选抢到一期后自动把**同名活动的后续期次**加入队列继续抢。
 - **LLM Tool（v1.2.0）**：把到梦空间能力暴露给 AI，可直接用自然语言查询活动、查学分、报名、预设抢报。
 - **WebUI 页面（v1.2.0）**：类到梦空间 App 的插件页面，看学分/诚信分、活动列表、我的活动，一键报名 / 预设抢报。
+- **WebUI 桥接修复（v1.3.1）**：补 `metadata.yaml` 的 `views` 声明、前端改用相对 endpoint、脚本外置为 `type="module"`，修复页面一直「未链接到宿主 / 加载中」。
 
 ---
 
@@ -164,12 +165,32 @@
 - 顶部：账号（姓名 / 学校 / 脱敏手机）+ 三个数字块（已得学分 / 可争取学分 / 诚信分）
 - **活动列表**：搜索、只显示可报名、状态标签（可报名 / 待开放 / 不可报名 / 已报名）、「立即报名」「预设抢报」按钮
 - **我的活动**：学分汇总 + 已报名活动列表
-- **抢报任务**：任务状态、尝试次数、取消任务、清理已结束
-- 跟随 AstrBot 明暗主题（`html[data-theme]`）
+- **抢报任务**：任务状态、尝试次数、取消任务、清理已结束、待确认任务的「要抢 / 不抢」
+- 跟随 AstrBot 明暗主题（`html[data-theme]` + `onContext` 兜底），并优先复用宿主注入的 `--astrbot-color-*` 变量
+
+页面结构（v1.3.1 起拆分为独立脚本，避免宿主 SDK 注入顺序问题）：
+
+```
+views/dmkj/
+├── index.html   # 仅含结构 + 样式，末尾 <script type="module" src="./app.js">
+└── app.js       # 全部前端逻辑
+```
+
+`metadata.yaml` 需声明 `views`，宿主才会扫描到该页面：
+
+```yaml
+views:
+  - name: dmkj
+    target: plugin_page
+    title: 到梦空间
+```
 
 后端路由（`context.register_web_api`，前缀 `/astrbot_plugin_dmkj_finder`）：
 `GET /overview`、`GET /activities`、`GET /detail`、`GET /my`、`GET /tasks`、
-`POST /join`、`POST /grab`、`POST /grab/cancel`。
+`POST /join`、`POST /grab`、`POST /grab/cancel`、`POST /grab/answer`。
+
+> 注意：前端 `apiGet` / `apiPost` 传的是**插件内相对路径**（如 `"overview"`），
+> 不要带 `/astrbot_plugin_dmkj_finder` 前缀——bridge 会自动拼接，带前缀会 404。
 
 ---
 
@@ -311,9 +332,11 @@ ID：1234568
   - **平台规则风险**：到梦空间是学校官方平台，自动化高频报名请求可能触发风控、扣诚信分甚至封号。请自行评估，建议保持默认的 800ms 间隔，不要调得过小、不要同时抢多个活动。
   - 若报名需要填写表单选项（`data`），当前提交空数组，部分活动可能因表单校验失败而报错。
   - **v1.2.0 起改为队列模式**：任务落盘到 `grab_tasks.json`，插件重启后继续有效。若任务已过期（报名截止）会标记 `已过期` 并推送提醒，不会静默丢弃。
-- **WebUI 页面打不开 / 空白**：
-  - 页面需在 AstrBot WebUI 内打开（受限 iframe），**直接双击 HTML 文件不工作**（拿不到 `AstrBotPluginView` 桥接）。
-  - 若 AstrBot 版本过旧没有 `register_web_api`，插件启动日志会打印「不支持 register_web_api，WebUI 不可用」，此时功能（指令、推送、LLM Tool）不受影响。
+- **WebUI 页面一直「信息加载中」/ 提示「未链接到宿主」「未检测到宿主桥接」**（v1.3.1 已修）：
+  - **原因 1**：`metadata.yaml` 没声明 `views`，宿主不扫描该页面。v1.3.1 已补 `views: - name: dmkj`。
+  - **原因 2**：前端把完整路径 `/astrbot_plugin_dmkj_finder/overview` 传给 `apiGet`，而 bridge 会自动拼插件名前缀，结果变成 `/{plugin}/{plugin}/overview` 报 404。v1.3.1 起统一用相对路径 `"overview"`。
+  - **原因 3**：脚本内联在 HTML 里，可能早于宿主注入 `window.AstrBotPluginView`。v1.3.1 已拆到 `views/dmkj/app.js`，以 `<script type="module">` 加载。
+  - 升级后请**重载插件**（插件管理页点重载/重启 AstrBot），再刷新插件页面。页面现在会在桥接缺失或接口失败时显示明确错误 + 「重试」按钮，不会再永久转圈。
   - 页面数据来自活动列表缓存（3 分钟），刚报名完可能短暂显示旧状态，点「刷新」即可。
 
 ---
@@ -328,7 +351,8 @@ astrbot_plugin_dmkj_finder/
 ├── grab_queue.py      # 抢报任务队列（持久化 + 后台 worker）
 ├── seen_store.py      # 持久化去重
 ├── card_render.py     # 本地 Pillow 长图渲染
-├── views/dmkj/index.html  # WebUI 页面
+├── views/dmkj/index.html  # WebUI 页面结构 + 样式
+├── views/dmkj/app.js      # WebUI 页面逻辑（type="module" 加载）
 ├── .astrbot-plugin/i18n/zh-CN.json  # 页面标题
 ├── _conf_schema.json  # 配置项定义
 ├── metadata.yaml
