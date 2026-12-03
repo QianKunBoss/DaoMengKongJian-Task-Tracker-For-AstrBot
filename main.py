@@ -76,7 +76,7 @@ except ImportError:  # pragma: no cover
         render_card = None
 
 PLUGIN_ID = "astrbot_plugin_dmkj_finder"
-PLUGIN_VERSION = "1.2.0"
+PLUGIN_VERSION = "1.2.1"
 
 # 长图卡片模板（Jinja2）：白底 + 钢蓝主色 + 圆角卡片，full_page 截图即为长图
 CARD_TMPL = """<!DOCTYPE html>
@@ -170,7 +170,7 @@ class DmkjFinderPlugin(Star):
         os.makedirs(str(data_dir), exist_ok=True)
         self._data_dir = str(data_dir)
         self.seen = SeenStore(os.path.join(str(data_dir), "seen.json"))
-        self._push_umo = (self.config.get("push", {}) or {}).get("session") or None
+        self._push_umo = self._normalize_umo((self.config.get("push", {}) or {}).get("session"))
         interval = int(self.config.get("poll_interval", 60))
 
         # 关键：把调度器显式绑定到 AstrBot 当前运行的事件循环。
@@ -212,10 +212,10 @@ class DmkjFinderPlugin(Star):
         if self.config.get("startup_push", True):
             self._schedule_startup(loop)
 
-        if not self._push_umo:
+        if not self._push_umo and not (self.config.get("push", {}) or {}).get("target_id"):
             logger.warning(
-                "[dmkj_finder] ⚠️ 未配置 push.session，开机推送将无法送达！"
-                "请在「想接收推送的群/私聊」里发 /dmkj session，把返回的字符串填到插件配置 push.session。"
+                "[dmkj_finder] ⚠️ 未配置推送目标（push.session），推送将无法送达！"
+                "请在插件配置里点开「推送目标会话」下拉，从已记录的会话中选择一个。"
             )
         logger.info("[dmkj_finder] 已启动，轮询间隔 %ds，已记录活动 %d 条", interval, len(self.seen))
 
@@ -246,6 +246,67 @@ class DmkjFinderPlugin(Star):
         if self.scheduler:
             self.scheduler.shutdown(wait=False)
             logger.info("[dmkj_finder] 调度器已关闭")
+
+    # ---------------- 推送目标解析 ----------------
+    @staticmethod
+    def _normalize_umo(raw) -> str | None:
+        """规范化配置里选中的会话标识（WebUI 的 umo 选择器会给字符串，也兼容 list 取第一个）。"""
+        if isinstance(raw, (list, tuple)):
+            raw = raw[0] if raw else ""
+        s = str(raw or "").strip()
+        if not s:
+            return None
+        # 全角冒号 / 多余空格容错
+        s = s.replace("：", ":").replace(" ", "")
+        return s or None
+
+    def _resolve_push_session(self) -> str | None:
+        """把配置里的会话解析成可发送的 UMO。
+
+        会话选择器保存的就应该是完整 UMO（平台ID:消息类型:会话ID）。但用户可能：
+          - 只填了 平台ID:消息类型（缺 session_id）；
+          - 用了通配 * 之类不适用于 send_message 的值。
+        这类情况下退回用平台里已知的会话兜底，避免推送静默失败。
+        """
+        umo = self._normalize_umo((self.config.get("push", {}) or {}).get("session")) or self._push_umo
+        if not umo:
+            return None
+        parts = umo.split(":")
+        valid = len(parts) >= 3 and parts[0] and parts[1] and parts[2]
+        if valid:
+            return umo
+        logger.warning("[dmkj_finder] push.session 格式不完整（%s），尝试自动补全会话", umo)
+        return self._guess_umo(parts[0] if parts else "")
+
+    def _guess_umo(self, hint_platform: str = "") -> str | None:
+        """从 AstrBot 已缓存的会话里猜一个可发送的 UMO（尽量匹配配置里的平台）。"""
+        for cache_attr in ("platform_message_history", "cached_umo_list", "platform_manager"):
+            obj = getattr(self.context, cache_attr, None)
+            if not obj:
+                continue
+            candidates = []
+            if isinstance(obj, dict):
+                candidates = list(obj.keys())
+            elif isinstance(obj, (list, tuple, set)):
+                candidates = [str(x) for x in obj]
+            for c in candidates:
+                s = str(c).replace("：", ":").strip()
+                p = s.split(":")
+                if len(p) < 3 or not all(p[:3]):
+                    continue
+                # 排除内存里的临时构建对象名
+                if s in ("platform_message_history",):
+                    continue
+                if hint_platform and p[0] != hint_platform:
+                    continue
+                logger.info("[dmkj_finder] 自动补全推送会话：%s", s)
+                return s
+        logger.warning(
+            "[dmkj_finder] 无法自动补全会话，push.session=%r 不可用于发送。"
+            "请用 /dmkj session 取当前会话标识，填到 push.session。",
+            hint_platform or "",
+        )
+        return None
 
     # ---------------- 拉取核心 ----------------
     def _poll_sync(self, filter_new: bool = True):
@@ -494,7 +555,7 @@ class DmkjFinderPlugin(Star):
         """
         if override:
             return override
-        for attempt in (self._push_umo, None):
+        for attempt in (self._resolve_push_session(), None):
             try:
                 pid = await self.context.get_current_chat_provider_id(umo=attempt)
                 if pid:
@@ -710,7 +771,7 @@ class DmkjFinderPlugin(Star):
 
         try:
             push = self.config.get("push", {}) or {}
-            session = session_override or push.get("session")
+            session = session_override or self._resolve_push_session()
             if session:
                 await self.context.send_message(session, MessageChain([image_comp]))
                 self._send_fail_streak = 0
@@ -726,7 +787,7 @@ class DmkjFinderPlugin(Star):
             else:
                 logger.warning(
                     "[dmkj_finder] ⚠️ 未配置推送目标（push.session 或 push.target_id），不会推送。"
-                    "请发 /dmkj session 复制会话标识并填到 push.session。"
+                    "请在插件配置的「推送目标会话」下拉里选一个会话。"
                 )
                 return False
         except Exception as e:
@@ -739,7 +800,7 @@ class DmkjFinderPlugin(Star):
 
     async def _send(self, text: str):
         push = self.config.get("push", {}) or {}
-        session = push.get("session")
+        session = self._resolve_push_session()
         chain = MessageChain([Plain(text)])
         # 止损：微信 iLink 通道频控惩罚期内连发会延长惩罚，连续失败 2 次后本次放弃
         if self._send_fail_streak >= 2:
@@ -765,7 +826,7 @@ class DmkjFinderPlugin(Star):
             else:
                 logger.warning(
                     "[dmkj_finder] ⚠️ 未配置推送目标（push.session 或 push.target_id），不会推送。"
-                    "请发 /dmkj session 复制会话标识并填到 push.session。"
+                    "请在插件配置的「推送目标会话」下拉里选一个会话。"
                 )
                 return
         except Exception as e:
@@ -876,7 +937,7 @@ class DmkjFinderPlugin(Star):
         mode = "AI 模型(AstrBot)" if llm.get("enabled") else "规则兜底"
         seen_n = len(self.seen) if self.seen else 0
         push_cfg = self.config.get("push", {}) or {}
-        target = push_cfg.get("session") or push_cfg.get("target_id") or "（未配置！发 /dmkj session 获取）"
+        target = self._resolve_push_session() or push_cfg.get("target_id") or "（未配置！请在插件配置里选择推送会话）"
         acc = self._login_info or {}
         yield event.plain_result(
             "到梦空间探测插件状态\n"
@@ -975,8 +1036,13 @@ class DmkjFinderPlugin(Star):
 
     @dmkj.command("session")
     async def dmkj_session(self, event: AstrMessageEvent):
-        """打印当前会话的 unified_msg_origin，复制到配置 push.session 即可接收推送"""
-        yield event.plain_result(f"当前会话标识（复制到 push.session）：\n{event.unified_msg_origin}")
+        """打印当前会话标识，用于在配置「推送目标会话」选择器里手动粘贴"""
+        yield event.plain_result(
+            "当前会话标识：\n"
+            f"{event.unified_msg_origin}\n\n"
+            "推荐做法：打开本插件配置 → 「推送目标会话」→ 直接下拉选择这个会话；\n"
+            "若下拉里没有，可把上面这一行粘贴进去。"
+        )
 
     @dmkj.command("tasks")
     async def dmkj_tasks(self, event: AstrMessageEvent):
@@ -1395,7 +1461,7 @@ class DmkjFinderPlugin(Star):
                        "joined_count": st["joined_count"], "trust": st["trust_score"],
                        "is_estimate": True},
             "joinable_count": len([a for a in acts if self._join_state(a)[0] in ("joinable", "upcoming")]),
-            "push_session": bool(cfg_push.get("session") or cfg_push.get("target_id")),
+            "push_session": bool(self._resolve_push_session() or cfg_push.get("target_id")),
             "grab_pending": len(self.grab_queue.pending()) if self.grab_queue else 0,
         })
 

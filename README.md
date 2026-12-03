@@ -61,7 +61,7 @@
 | `llm.enabled` | bool | 是否启用 AI 评分（false = 纯规则兜底，0 token） |
 | `llm.provider` | string（`_special: select_provider`） | 下拉选择用于评分的 AstrBot 模型；**留空 = 用 AstrBot 默认模型** |
 | `llm.batch_size` | int | 每次 LLM 调用打包的活动条数，默认 `12`；模型响应慢/超时可调小（如 `6`） |
-| `push.session` | string | 推送目标会话标识 `unified_msg_origin`（见下方获取方式，**必须配置，否则不推送**） |
+| `push.session` | string（`_special: umo`） | **推送目标会话**：在插件配置里点「推送目标会话」下拉，直接选一个已记录的会话；选不到时也可手动粘贴 `/dmkj session` 返回值 |
 | `push.as_image` | bool | 推荐较多时用长图卡片推送（默认 `true`；依赖 AstrBot 文转图服务，失败自动回退文本） |
 | `push.image_min` | int | 推荐条数 ≥ 此值才用长图，否则用文本（默认 `6`） |
 | `push.platform_id` / `push.target_id` / `push.is_group` | string/bool | 备选：仅 QQ（aiocqhttp）可用，填 QQ 号 / 群号 |
@@ -76,13 +76,19 @@
 
 > ⚠️ **不配置 `push.session`（或 `push.target_id`）插件不会推送任何消息**——开机扫描会正常运行（日志里有警告），但消息无处可发。
 
-机器人需要知道往哪发。最稳妥的方式：
+**推荐：用配置里的会话选择器**（v1.2.1 起）
 
-1. 在**你想接收推送的群 / 私聊**里给机器人发：`/dmkj session`
-2. 机器人会回一行 `unified_msg_origin` 字符串，复制它
-3. 粘贴到插件配置的 `push.session` 里保存并重启插件 / 重载
+1. 先在**你想接收推送的群 / 私聊**里给机器人随便发一条消息（让它把这个会话记录下来）
+2. 打开插件配置 → 「推送目标会话」→ 点下拉，选中那个会话
+3. 保存即可，无需重启
 
-（QQ 用户也可不填 `session`，改用 `push.target_id` + `push.platform_id` + `push.is_group`。）
+下拉里显示的是 `平台ID:群聊/私聊:会话ID`（即 UMO）。**选不到时**也可以手动输入：
+在目标会话发 `/dmkj session`，把返回的那一行粘贴进去。
+
+容错说明：插件会自动忽略多余空格与全角冒号；若你只填了 `平台ID:消息类型` 这种不完整值，
+插件会尝试从已记录的会话里自动补全，并在日志里打印实际使用的会话。
+
+（QQ 用户也可不填 `session`，改用旧方式 `push.target_id` + `push.platform_id` + `push.is_group`。）
 
 验证是否配好：发 `/dmkj status`，看「推送目标」一行是否显示那个会话串；再发 `/dmkj scan` 立即触发一次「总结+推荐」推送，确认能收到。
 

@@ -94,22 +94,25 @@
       },
       "session": {
         "type": "string",
-        "description": "unified_msg_origin 会话标识（在目标群/私聊发 /dmkj session 复制，推荐用这个）",
+        "description": "推送目标会话（从 AstrBot 已记录的会话里选择；选不到时可手动粘贴 UMO）",
+        "hint": "点右侧下拉即可从「与机器人聊过的会话」中选择；格式为 平台ID:群聊/私聊:会话ID。留空则插件不推送。",
+        "obvious_hint": true,
+        "_special": "umo",
         "default": ""
       },
       "platform_id": {
         "type": "string",
-        "description": "备选：aiocqhttp(QQ) 平台时用，填平台 id",
+        "description": "备选（旧方式）：aiocqhttp(QQ) 平台时用，填平台 id；已选上面的会话时可忽略",
         "default": ""
       },
       "target_id": {
         "type": "string",
-        "description": "备选：QQ 号/群号（仅 aiocqhttp 生效）",
+        "description": "备选（旧方式）：QQ 号/群号（仅 aiocqhttp 生效）；已选上面的会话时可忽略",
         "default": ""
       },
       "is_group": {
         "type": "bool",
-        "description": "备选：target_id 是否为群",
+        "description": "备选（旧方式）：target_id 是否为群",
         "default": false
       }
     }
